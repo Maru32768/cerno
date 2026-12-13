@@ -1,3 +1,9 @@
+pub mod gemini;
+mod http;
+pub mod secret;
+pub mod systemone;
+
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use cerno_kernel::authority::{PermittedRequest, ProviderKind};
@@ -5,11 +11,19 @@ use cerno_kernel::gate::Cause;
 use cerno_kernel::primitives::{Score, ScoreRange};
 use thiserror::Error;
 
-/// Raw answer returned by a System 1 backend adapter.
+/// Raw answer returned by a System 1 backend adapter for a single question.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawObservation {
     pub raw_decimal: String,
     pub score: Score,
+    pub reported_model: Option<String>,
+    pub input_tokens: u32,
+}
+
+/// Raw answers returned by a System 1 backend adapter for a batched multi-question call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawBatchObservation {
+    pub answers: BTreeMap<String, (String, Score)>,
     pub reported_model: Option<String>,
     pub input_tokens: u32,
 }

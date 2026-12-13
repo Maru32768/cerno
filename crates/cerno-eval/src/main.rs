@@ -1,9 +1,12 @@
+use std::env;
 use std::panic;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
+use cerno::backend::secret::Secret;
 use cerno::output::{emit_diag, write_stdout_line};
+use cerno_eval::spike::{LiveSpikeConfig, SpikeCase, run_live_spike};
 use cerno_eval::{EvalLabel, evaluate_replay, load_jsonl};
 use cerno_kernel::diag::DiagCode;
 use cerno_kernel::exit::ExitStatus;
@@ -57,6 +60,21 @@ enum EvalCommand {
         runs: usize,
         #[arg(last = true)]
         args: Vec<String>,
+    },
+    /// Run G0 live S1/S3 API spike against a labeled JSONL corpus (requires --allow-live-egress).
+    LiveSpike {
+        #[arg(long)]
+        corpus: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        passes: u8,
+        #[arg(long, default_value_t = 300)]
+        s3_limit: usize,
+        #[arg(long, default_value_t = 6)]
+        concurrency: usize,
+        #[arg(long)]
+        allow_live_egress: bool,
     },
 }
 
@@ -211,6 +229,57 @@ fn run() -> ExitStatus {
                 ExitStatus::UsageOrConfig
             }
         },
+        EvalCommand::LiveSpike {
+            corpus,
+            out_dir,
+            passes,
+            s3_limit,
+            concurrency,
+            allow_live_egress,
+        } => {
+            if !allow_live_egress {
+                emit_diag(DiagCode::OfflineModeActive);
+                return ExitStatus::Incomplete;
+            }
+            let Ok(cases): Result<Vec<SpikeCase>, _> = load_jsonl(&corpus) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            if cases.is_empty() || passes == 0 {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            }
+            let gemini_key = env::var("GEMINI_API_KEY")
+                .ok()
+                .and_then(|v| Secret::try_new(v).ok());
+            let typesafe_key = env::var("TYPESAFE_API_KEY")
+                .ok()
+                .and_then(|v| Secret::try_new(v).ok());
+            if gemini_key.is_none() && typesafe_key.is_none() {
+                emit_diag(DiagCode::ProviderCredentialsRejected);
+                return ExitStatus::Incomplete;
+            }
+            let cfg = LiveSpikeConfig {
+                passes,
+                s3_limit,
+                concurrency,
+                gemini_key,
+                typesafe_key,
+            };
+            match run_live_spike(&cases, &out_dir, cfg) {
+                Ok(summary) => match serde_json::to_string_pretty(&summary) {
+                    Ok(json) if write_stdout_line(&json).is_ok() => ExitStatus::Ok,
+                    _ => {
+                        emit_diag(DiagCode::InternalDefect);
+                        ExitStatus::Internal
+                    }
+                },
+                Err(_) => {
+                    emit_diag(DiagCode::InternalDefect);
+                    ExitStatus::Internal
+                }
+            }
+        }
     }
 }
 

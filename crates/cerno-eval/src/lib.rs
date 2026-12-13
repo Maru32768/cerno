@@ -1,3 +1,5 @@
+pub mod spike;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};

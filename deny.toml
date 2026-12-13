@@ -14,6 +14,7 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "MPL-2.0",
@@ -36,6 +37,7 @@ deny = [
     { crate = "anyhow", reason = "use typed thiserror enums to preserve exit code mapping" },
     { crate = "git2", reason = "use pure-Rust gix instead of libgit2 C build" },
     { crate = "gix", wrappers = ["cerno"], reason = "Git IO is isolated to the cerno shell crate" },
+    { crate = "ureq", wrappers = ["cerno"], reason = "HTTP egress is isolated to cerno backend adapters" },
     { crate = "tree-sitter", wrappers = ["cerno-extract"], reason = "CST parsing is isolated to cerno-extract" },
 ]
 
