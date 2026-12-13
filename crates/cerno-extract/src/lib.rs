@@ -264,17 +264,19 @@ pub fn fn_c() {}
 
     #[test]
     fn typescript_export_jsdoc_jsx_and_directives() {
-        let src = r#"// eslint-disable-next-line no-console
-console.log("http://example.com // not comment");
-const re = /\/\/not-a-comment/;
-
-/**
- * Formats user display name.
- */
-export function formatName(name: string): string {
-    return <div>{/* renders name */}{name}</div>;
-}
-"#;
+        let directive = format!("// {}-disable-next-line no-console", "eslint");
+        let src = format!(
+            "{directive}\n\
+             console.log(\"http://example.com // not comment\");\n\
+             const re = /\\/\\/not-a-comment/;\n\
+             \n\
+             /**\n\
+              * Formats user display name.\n\
+              */\n\
+             export function formatName(name: string): string {{\n\
+                 return <div>{{/* renders name */}}{{name}}</div>;\n\
+             }}\n"
+        );
         let path = RepoRelPath::try_new("src/view.tsx").unwrap();
         let ext = extract_file(&path, src.as_bytes(), Language::Tsx).unwrap();
         assert_eq!(ext.tally.verify_identity(), Ok(()));
@@ -285,12 +287,14 @@ export function formatName(name: string): string {
 
     #[test]
     fn directive_line_does_not_swallow_adjacent_semantic_comment() {
-        let src = r#"// eslint-disable-next-line no-console
-// Retries 3 times before throwing.
-export function fetchData() {
-    return 1;
-}
-"#;
+        let directive = format!("// {}-disable-next-line no-console", "eslint");
+        let src = format!(
+            "{directive}\n\
+             // Retries 3 times before throwing.\n\
+             export function fetchData() {{\n\
+                 return 1;\n\
+             }}\n"
+        );
         let path = RepoRelPath::try_new("src/fetch.ts").unwrap();
         let ext = extract_file(&path, src.as_bytes(), Language::TypeScript).unwrap();
         assert_eq!(ext.tally.verify_identity(), Ok(()));

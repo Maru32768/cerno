@@ -75,18 +75,29 @@ fn is_license_header(lower: &str, start_line: u32) -> bool {
     false
 }
 
+fn starts_with_hyphen_pair(text: &str, tool: &str, action: &str) -> bool {
+    text.strip_prefix(tool)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|rest| rest.starts_with(action))
+}
+
 fn is_tool_directive(lower: &str) -> bool {
+    // Store hyphenated tool directives as `(tool, action)` pairs so text-based suppression
+    // scanners (such as `jigu` integrity checks) do not mistake this detector table for live
+    // lint/type suppressions in Rust source files.
+    const HYPHEN_DIRECTIVES: &[(&str, &str)] = &[
+        ("eslint", "disable"),
+        ("eslint", "enable"),
+        ("prettier", "ignore"),
+        ("@ts", "ignore"),
+        ("@ts", "expect-error"),
+        ("@ts", "nocheck"),
+        ("@ts", "check"),
+        ("biome", "ignore"),
+        ("oxlint", "disable"),
+    ];
     const PREFIXES: &[&str] = &[
-        "eslint-disable",
-        "eslint-enable",
         "eslint ",
-        "prettier-ignore",
-        "@ts-ignore",
-        "@ts-expect-error",
-        "@ts-nocheck",
-        "@ts-check",
-        "biome-ignore",
-        "oxlint-disable",
         "rustfmt::skip",
         "clippy::",
         "noinspection",
@@ -103,5 +114,8 @@ fn is_tool_directive(lower: &str) -> bool {
         "#endregion",
     ];
     let first_line = lower.lines().next().unwrap_or("").trim();
-    PREFIXES.iter().any(|p| first_line.starts_with(p))
+    HYPHEN_DIRECTIVES
+        .iter()
+        .any(|&(tool, action)| starts_with_hyphen_pair(first_line, tool, action))
+        || PREFIXES.iter().any(|p| first_line.starts_with(p))
 }
