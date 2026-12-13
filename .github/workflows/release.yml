@@ -291,9 +291,10 @@ jobs:
           Invoke-Checked "git add comment" { git add src\lib.rs }
 
           $ErrorActionPreference = "Continue"
-          $stderr = & mise exec $spec -- cerno check --staged --format json 2>&1 1>$null | Out-String
+          & mise exec $spec -- cerno check --staged --format json > out.json 2> err.txt
           $rc = $LASTEXITCODE
           $ErrorActionPreference = "Stop"
+          $stderr = Get-Content -Path "err.txt" -Raw
           if ($rc -ne 3) { throw "expected exit 3 on offline staged comment, got $rc" }
           if ($stderr -notmatch "cerno\[E300\]") { throw "expected cerno[E300] on stderr, got: $stderr" }
           exit 0
