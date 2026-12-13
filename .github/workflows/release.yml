@@ -191,7 +191,7 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber --repo "$REPO"
+            echo "Release $TAG already exists; preserving immutable published assets."
           else
             gh release create "$TAG" release-assets/* \
               --repo "$REPO" \
@@ -214,6 +214,7 @@ jobs:
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
           install: false
+          cache: false
 
       - name: Install via mise github backend and run offline smoke (Unix)
         if: matrix.os != 'windows-latest'
