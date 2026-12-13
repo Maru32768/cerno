@@ -1,4 +1,5 @@
 use std::env;
+use std::fs;
 use std::panic;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -8,6 +9,7 @@ use cerno::backend::secret::Secret;
 use cerno::output::{emit_diag, write_stdout_line};
 use cerno_eval::spike::{LiveSpikeConfig, SpikeCase, run_live_spike};
 use cerno_eval::{EvalLabel, evaluate_replay, load_jsonl};
+use cerno_kernel::authority::VerifiedRepoTrust;
 use cerno_kernel::diag::DiagCode;
 use cerno_kernel::exit::ExitStatus;
 use cerno_kernel::gate::GateBand;
@@ -61,7 +63,7 @@ enum EvalCommand {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Run G0 live S1/S3 API spike against a labeled JSONL corpus (requires --allow-live-egress).
+    /// Run G0 live S1/S3 API spike against a labeled JSONL corpus (requires --allow-live-egress and --paid-tier-confirmed).
     LiveSpike {
         #[arg(long)]
         corpus: PathBuf,
@@ -73,8 +75,14 @@ enum EvalCommand {
         s3_limit: usize,
         #[arg(long, default_value_t = 6)]
         concurrency: usize,
+        #[arg(long, default_value_t = 10_000)]
+        max_requests: u32,
+        #[arg(long, default_value_t = 5_000_000)]
+        max_micro_usd: u64,
         #[arg(long)]
         allow_live_egress: bool,
+        #[arg(long)]
+        paid_tier_confirmed: bool,
     },
 }
 
@@ -235,13 +243,20 @@ fn run() -> ExitStatus {
             passes,
             s3_limit,
             concurrency,
+            max_requests,
+            max_micro_usd,
             allow_live_egress,
+            paid_tier_confirmed,
         } => {
-            if !allow_live_egress {
+            if !allow_live_egress || !paid_tier_confirmed {
                 emit_diag(DiagCode::OfflineModeActive);
                 return ExitStatus::Incomplete;
             }
-            let Ok(cases): Result<Vec<SpikeCase>, _> = load_jsonl(&corpus) else {
+            let Ok(canon_corpus) = fs::canonicalize(&corpus) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(cases): Result<Vec<SpikeCase>, _> = load_jsonl(&canon_corpus) else {
                 emit_diag(DiagCode::ConfigInvalid);
                 return ExitStatus::UsageOrConfig;
             };
@@ -259,10 +274,18 @@ fn run() -> ExitStatus {
                 emit_diag(DiagCode::ProviderCredentialsRejected);
                 return ExitStatus::Incomplete;
             }
+            let trust = VerifiedRepoTrust {
+                repo_label: canon_corpus.display().to_string(),
+                local_path_verified: canon_corpus.is_file(),
+                remote_corroborated: paid_tier_confirmed,
+            };
             let cfg = LiveSpikeConfig {
                 passes,
                 s3_limit,
                 concurrency,
+                max_requests,
+                max_micro_usd,
+                trust,
                 gemini_key,
                 typesafe_key,
             };
@@ -275,8 +298,8 @@ fn run() -> ExitStatus {
                     }
                 },
                 Err(_) => {
-                    emit_diag(DiagCode::InternalDefect);
-                    ExitStatus::Internal
+                    emit_diag(DiagCode::ConfigInvalid);
+                    ExitStatus::UsageOrConfig
                 }
             }
         }

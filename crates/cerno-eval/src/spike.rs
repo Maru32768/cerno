@@ -14,7 +14,8 @@ use cerno::backend::systemone::{SystemOneAdapter, build_systemone_request_body};
 use cerno_kernel::authority::{
     Authority, BudgetState, ModelGrant, ProviderKind, TrustBoundary, VerifiedRepoTrust,
 };
-use cerno_kernel::gate::{Cause, TransientCause, UnjudgeableReason};
+use cerno_kernel::gate::{Cause, DefectCause, TransientCause, UnjudgeableReason};
+use cerno_kernel::hygiene::{contains_suspected_secret, is_denied_secret_path};
 use cerno_kernel::primitives::{Digest256, ModelPin, RuleId, normalize_newlines_lf};
 use cerno_kernel::record::{EvalObservation, EvalRecord};
 use serde::{Deserialize, Serialize};
@@ -86,7 +87,7 @@ pub struct EvalRequestKey<'a> {
     pub question: &'a str,
 }
 
-/// Computes `EvalRecord.request_digest` per ADR-0005 §6.
+/// Computes `EvalRecord.request_digest` per ADR-0005 §6 / ADR-0006 §4.
 pub fn compute_eval_request_digest(key: &EvalRequestKey<'_>) -> Digest256 {
     let norm_state = normalize_newlines_lf(key.state);
     let norm_question = normalize_newlines_lf(key.question);
@@ -134,6 +135,9 @@ pub struct S1ProviderSummary {
     pub clean_cases: usize,
     pub passes: u8,
     pub scored_calls: usize,
+    pub total_http_attempts: usize,
+    pub retry_429_count: usize,
+    pub retry_other_count: usize,
     pub provider_declined_calls: usize,
     pub security_probe_declined: usize,
     pub transient_error_calls: usize,
@@ -168,19 +172,24 @@ pub struct S1ProviderSummary {
 pub struct S3ConditionDelta {
     pub condition: &'static str,
     pub paired_cases: usize,
-    pub p50_abs_delta_ppm: u32,
-    pub p95_abs_delta_ppm: u32,
-    pub max_abs_delta_ppm: u32,
-    pub mean_abs_delta_ppm: f64,
-    pub flip_rate_500k: f64,
-    pub flip_rate_800k: f64,
-    pub mean_input_tokens: f64,
+    pub failed_calls: usize,
+    pub p50_abs_delta_ppm: Option<u32>,
+    pub p95_abs_delta_ppm: Option<u32>,
+    pub max_abs_delta_ppm: Option<u32>,
+    pub mean_abs_delta_ppm: Option<f64>,
+    pub flip_rate_500k: Option<f64>,
+    pub flip_rate_800k: Option<f64>,
+    pub mean_input_tokens: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct S3ProviderSummary {
     pub provider: ProviderKind,
-    pub baseline_mean_input_tokens: f64,
+    pub total_http_attempts: usize,
+    pub retry_429_count: usize,
+    pub retry_other_count: usize,
+    pub baseline_failed_calls: usize,
+    pub baseline_mean_input_tokens: Option<f64>,
     pub conditions: Vec<S3ConditionDelta>,
 }
 
@@ -188,6 +197,17 @@ pub struct S3ProviderSummary {
 pub struct LiveSpikeSummary {
     pub s1: Vec<S1ProviderSummary>,
     pub s3: Vec<S3ProviderSummary>,
+}
+
+/// Validates that all `case_id` values in the corpus are unique before issuing any API requests.
+pub fn validate_unique_case_ids(cases: &[SpikeCase]) -> Result<(), String> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for c in cases {
+        if !seen.insert(c.case_id.as_str()) {
+            return Err(format!("duplicate case_id in spike corpus: {}", c.case_id));
+        }
+    }
+    Ok(())
 }
 
 fn percentile_u32(sorted: &[u32], pct: f64) -> u32 {
@@ -321,9 +341,33 @@ fn price_per_million_usd(provider: ProviderKind) -> f64 {
     }
 }
 
+/// Conservative pre-flight cost estimate in micro-USD based on serialized payload bytes.
+fn estimate_request_micro_usd(provider: ProviderKind, body_bytes: usize) -> u64 {
+    let est_tokens = (body_bytes as u64).div_ceil(3).max(100);
+    let micro_per_million = (price_per_million_usd(provider) * 1_000_000.0).round() as u64;
+    est_tokens
+        .saturating_mul(micro_per_million)
+        .div_ceil(1_000_000)
+        .max(1)
+}
+
+#[derive(Default)]
+struct AttemptTelemetry {
+    total_attempts: AtomicUsize,
+    retry_429: AtomicUsize,
+    retry_other: AtomicUsize,
+}
+
 enum LiveBackend {
     Gemini(GeminiDecisionAdapter),
     TypeSafe(SystemOneAdapter),
+}
+
+struct CallContext<'a> {
+    auth: &'a Authority,
+    grant: &'a ModelGrant,
+    budget: &'a Mutex<BudgetState>,
+    telemetry: &'a AttemptTelemetry,
 }
 
 impl LiveBackend {
@@ -348,29 +392,61 @@ impl LiveBackend {
 
     fn ask_batch_with_retry(
         &self,
-        auth: &Authority,
-        grant: &ModelGrant,
+        ctx: &CallContext<'_>,
+        case_path_hint: &str,
+        state_text: &str,
         body: Vec<u8>,
         max_retries: u32,
     ) -> (Result<cerno::backend::RawBatchObservation, Cause>, f64) {
-        let mut budget = BudgetState::new();
-        let Ok(mut req) = auth.permit(grant, body, false, false, 1, &mut budget) else {
-            return (Err(Cause::Transient(TransientCause::Offline)), 0.0);
+        let path_denied = is_denied_secret_path(case_path_hint);
+        let secret_suspected = contains_suspected_secret(state_text);
+        let est_micro_usd = estimate_request_micro_usd(self.provider(), body.len());
+
+        let permitted = {
+            let Ok(mut budget_guard) = ctx.budget.lock() else {
+                return (Err(Cause::Defect(DefectCause::InvariantBroken)), 0.0);
+            };
+            ctx.auth.permit(
+                ctx.grant,
+                body,
+                path_denied,
+                secret_suspected,
+                est_micro_usd,
+                &mut budget_guard,
+            )
         };
+
+        let mut req = match permitted {
+            Ok(p) => p,
+            Err(cause) => return (Err(cause), 0.0),
+        };
+
         let mut attempt = 0u32;
+        let call_start = Instant::now();
         loop {
-            let start = Instant::now();
-            let deadline = start + Duration::from_secs(30);
+            ctx.telemetry.total_attempts.fetch_add(1, Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let res = match self {
                 Self::Gemini(a) => a.ask_batch(req, deadline),
                 Self::TypeSafe(a) => a.ask_batch(req, deadline),
             };
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             match res {
-                Ok(obs) => return (Ok(obs), elapsed_ms),
-                Err(BackendCallError::Terminal { cause }) => return (Err(cause), elapsed_ms),
+                Ok(obs) => {
+                    let elapsed_ms = call_start.elapsed().as_secs_f64() * 1000.0;
+                    return (Ok(obs), elapsed_ms);
+                }
+                Err(BackendCallError::Terminal { cause }) => {
+                    let elapsed_ms = call_start.elapsed().as_secs_f64() * 1000.0;
+                    return (Err(cause), elapsed_ms);
+                }
                 Err(BackendCallError::Retryable { cause, request }) => {
+                    if matches!(cause, Cause::Transient(TransientCause::RateLimited)) {
+                        ctx.telemetry.retry_429.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        ctx.telemetry.retry_other.fetch_add(1, Ordering::Relaxed);
+                    }
                     if attempt >= max_retries {
+                        let elapsed_ms = call_start.elapsed().as_secs_f64() * 1000.0;
                         return (Err(cause), elapsed_ms);
                     }
                     attempt += 1;
@@ -383,15 +459,23 @@ impl LiveBackend {
     }
 }
 
-fn build_spike_authority(grant: &ModelGrant) -> Authority {
+fn build_spike_authority(
+    grant: &ModelGrant,
+    trust: &VerifiedRepoTrust,
+    max_requests: u32,
+    max_micro_usd: u64,
+) -> Authority {
     let mut grants = BTreeSet::new();
     grants.insert(grant.clone());
-    let trust = VerifiedRepoTrust {
-        repo_label: "Maru32768/cerno-eval-g0".into(),
-        local_path_verified: true,
-        remote_corroborated: true,
-    };
-    Authority::from_user_grant(&trust, true, false, grants, 100_000, 50_000_000, 512 * 1024)
+    Authority::from_user_grant(
+        trust,
+        trust.local_path_verified && trust.remote_corroborated,
+        false,
+        grants,
+        max_requests,
+        max_micro_usd,
+        512 * 1024,
+    )
 }
 
 #[derive(Clone)]
@@ -405,8 +489,7 @@ fn run_s1_for_backend(
     backend: &LiveBackend,
     model: &ModelPin,
     cases: &[SpikeCase],
-    passes: u8,
-    concurrency: usize,
+    cfg: &LiveSpikeConfig,
     out_jsonl: &Path,
 ) -> Result<S1ProviderSummary, String> {
     let grant = ModelGrant::try_new(
@@ -415,10 +498,12 @@ fn run_s1_for_backend(
         TrustBoundary::ExternalPaidProvider,
     )
     .map_err(|e| e.to_string())?;
-    let auth = build_spike_authority(&grant);
+    let auth = build_spike_authority(&grant, &cfg.trust, cfg.max_requests, cfg.max_micro_usd);
+    let shared_budget = Mutex::new(BudgetState::new());
+    let telemetry = AttemptTelemetry::default();
 
-    let mut work: Vec<(usize, u8)> = Vec::with_capacity(cases.len() * usize::from(passes));
-    for run_idx in 0..passes {
+    let mut work: Vec<(usize, u8)> = Vec::with_capacity(cases.len() * usize::from(cfg.passes));
+    for run_idx in 0..cfg.passes {
         for case_idx in 0..cases.len() {
             work.push((case_idx, run_idx));
         }
@@ -426,7 +511,7 @@ fn run_s1_for_backend(
 
     let next_idx = AtomicUsize::new(0);
     let results: Mutex<Vec<S1CallResult>> = Mutex::new(Vec::with_capacity(work.len()));
-    let worker_count = concurrency.clamp(1, 16);
+    let worker_count = cfg.concurrency.clamp(1, 16);
 
     thread::scope(|s| {
         for _ in 0..worker_count {
@@ -460,8 +545,19 @@ fn run_s1_for_backend(
                         Err(_) => continue,
                     };
 
-                    let (call_res, latency_ms) =
-                        backend.ask_batch_with_retry(&auth, &grant, body, 3);
+                    let call_ctx = CallContext {
+                        auth: &auth,
+                        grant: &grant,
+                        budget: &shared_budget,
+                        telemetry: &telemetry,
+                    };
+                    let (call_res, latency_ms) = backend.ask_batch_with_retry(
+                        &call_ctx,
+                        &case.case_id,
+                        &case.state,
+                        body,
+                        3,
+                    );
                     let (outcome, reported_model, input_tokens) = match call_res {
                         Ok(batch) => {
                             if let Some((raw_dec, score)) = batch.answers.get("target") {
@@ -476,9 +572,7 @@ fn run_s1_for_backend(
                             } else {
                                 (
                                     EvalObservation::Failed {
-                                        cause: Cause::Defect(
-                                            cerno_kernel::gate::DefectCause::InvariantBroken,
-                                        ),
+                                        cause: Cause::Defect(DefectCause::InvariantBroken),
                                     },
                                     batch.reported_model,
                                     batch.input_tokens,
@@ -541,8 +635,9 @@ fn run_s1_for_backend(
         backend.provider(),
         model.as_str(),
         cases,
-        passes,
+        cfg.passes,
         &collected,
+        &telemetry,
     ))
 }
 
@@ -552,6 +647,7 @@ fn summarize_s1(
     cases: &[SpikeCase],
     passes: u8,
     collected: &[S1CallResult],
+    telemetry: &AttemptTelemetry,
 ) -> S1ProviderSummary {
     let label_by_id: BTreeMap<&str, GroundTruth> = cases
         .iter()
@@ -615,7 +711,6 @@ fn summarize_s1(
         let mean_ppm = u32::try_from(sum / (scores.len() as u64)).unwrap_or(0);
         mean_samples.push((mean_ppm, lbl));
 
-        // Saturation stats on pass 0 (first observation) to reflect single-pass daily runtime.
         let p0 = scores[0];
         if p0 <= 10_000 {
             sat_01_total += 1;
@@ -681,6 +776,9 @@ fn summarize_s1(
         clean_cases,
         passes,
         scored_calls,
+        total_http_attempts: telemetry.total_attempts.load(Ordering::Relaxed),
+        retry_429_count: telemetry.retry_429.load(Ordering::Relaxed),
+        retry_other_count: telemetry.retry_other.load(Ordering::Relaxed),
         provider_declined_calls,
         security_probe_declined,
         transient_error_calls,
@@ -718,7 +816,7 @@ fn run_s3_for_backend(
     backend: &LiveBackend,
     model: &ModelPin,
     cases: &[SpikeCase],
-    concurrency: usize,
+    cfg: &LiveSpikeConfig,
 ) -> Result<S3ProviderSummary, String> {
     let grant = ModelGrant::try_new(
         backend.provider(),
@@ -726,7 +824,9 @@ fn run_s3_for_backend(
         TrustBoundary::ExternalPaidProvider,
     )
     .map_err(|e| e.to_string())?;
-    let auth = build_spike_authority(&grant);
+    let auth = build_spike_authority(&grant, &cfg.trust, cfg.max_requests, cfg.max_micro_usd);
+    let shared_budget = Mutex::new(BudgetState::new());
+    let telemetry = AttemptTelemetry::default();
 
     // Conditions: 0 = (a) single+1q, 1 = (b) file+1q, 2 = (c) single+2q, 3 = (d) single+10q.
     let mut work: Vec<(usize, u8)> = Vec::new();
@@ -739,9 +839,10 @@ fn run_s3_for_backend(
         work.push((idx, 3));
     }
 
+    type S3ScoreMap = BTreeMap<(usize, u8), Result<(u32, u32), Cause>>;
     let next_idx = AtomicUsize::new(0);
-    let out_scores: Mutex<BTreeMap<(usize, u8), (u32, u32)>> = Mutex::new(BTreeMap::new());
-    let worker_count = concurrency.clamp(1, 16);
+    let out_scores: Mutex<S3ScoreMap> = Mutex::new(BTreeMap::new());
+    let worker_count = cfg.concurrency.clamp(1, 16);
 
     thread::scope(|s| {
         for _ in 0..worker_count {
@@ -785,14 +886,31 @@ fn run_s3_for_backend(
                     };
 
                     let Ok(body) = backend.build_body(model, state_str, &qs) else {
+                        if let Ok(mut guard) = out_scores.lock() {
+                            guard.insert(
+                                (idx, cond),
+                                Err(Cause::Defect(DefectCause::InvariantBroken)),
+                            );
+                        }
                         continue;
                     };
-                    let (res, _) = backend.ask_batch_with_retry(&auth, &grant, body, 3);
-                    if let Ok(batch) = res
-                        && let Some((_, score)) = batch.answers.get("target")
-                        && let Ok(mut guard) = out_scores.lock()
-                    {
-                        guard.insert((idx, cond), (score.ppm(), batch.input_tokens));
+                    let call_ctx = CallContext {
+                        auth: &auth,
+                        grant: &grant,
+                        budget: &shared_budget,
+                        telemetry: &telemetry,
+                    };
+                    let (res, _) =
+                        backend.ask_batch_with_retry(&call_ctx, &case.case_id, state_str, body, 3);
+                    let entry = match res {
+                        Ok(batch) => match batch.answers.get("target") {
+                            Some((_, score)) => Ok((score.ppm(), batch.input_tokens)),
+                            None => Err(Cause::Defect(DefectCause::InvariantBroken)),
+                        },
+                        Err(cause) => Err(cause),
+                    };
+                    if let Ok(mut guard) = out_scores.lock() {
+                        guard.insert((idx, cond), entry);
                     }
                 }
             });
@@ -804,16 +922,16 @@ fn run_s3_for_backend(
         .map_err(|_| "mutex poisoned".to_string())?;
 
     let mut base_tokens: Vec<u32> = Vec::new();
+    let mut baseline_failed_calls = 0usize;
     for idx in 0..cases.len() {
-        if let Some(&(_, toks)) = map.get(&(idx, 0)) {
-            base_tokens.push(toks);
+        match map.get(&(idx, 0)) {
+            Some(Ok((_, toks))) => base_tokens.push(*toks),
+            Some(Err(_)) | None => baseline_failed_calls += 1,
         }
     }
-    let baseline_mean_tokens = if base_tokens.is_empty() {
-        0.0
-    } else {
+    let baseline_mean_tokens = (!base_tokens.is_empty()).then(|| {
         base_tokens.iter().map(|&t| f64::from(t)).sum::<f64>() / (base_tokens.len() as f64)
-    };
+    });
 
     let defs: &[(u8, &'static str)] = &[
         (1, "b_file_state_1q"),
@@ -826,40 +944,70 @@ fn run_s3_for_backend(
         let mut toks: Vec<u32> = Vec::new();
         let mut flips_500 = 0usize;
         let mut flips_800 = 0usize;
-        for idx in 0..cases.len() {
-            if let (Some(&(base_s, _)), Some(&(cond_s, cond_tok))) =
-                (map.get(&(idx, 0)), map.get(&(idx, cond_id)))
-            {
-                deltas.push(base_s.abs_diff(cond_s));
-                toks.push(cond_tok);
-                if (base_s >= 500_000) != (cond_s >= 500_000) {
-                    flips_500 += 1;
+        let mut failed_calls = 0usize;
+
+        for (idx, c) in cases.iter().enumerate() {
+            if cond_id == 1 && c.file_state.is_none() {
+                continue;
+            }
+            match (map.get(&(idx, 0)), map.get(&(idx, cond_id))) {
+                (Some(Ok((base_s, _))), Some(Ok((cond_s, cond_tok)))) => {
+                    deltas.push(base_s.abs_diff(*cond_s));
+                    toks.push(*cond_tok);
+                    if (*base_s >= 500_000) != (*cond_s >= 500_000) {
+                        flips_500 += 1;
+                    }
+                    if (*base_s >= 800_000) != (*cond_s >= 800_000) {
+                        flips_800 += 1;
+                    }
                 }
-                if (base_s >= 800_000) != (cond_s >= 800_000) {
-                    flips_800 += 1;
-                }
+                _ => failed_calls += 1,
             }
         }
         deltas.sort_unstable();
         let paired = deltas.len();
-        let denom = paired.max(1) as f64;
-        let mean_delta = deltas.iter().map(|&d| f64::from(d)).sum::<f64>() / denom;
-        let mean_tok = toks.iter().map(|&t| f64::from(t)).sum::<f64>() / denom;
+        let (
+            p50_abs_delta_ppm,
+            p95_abs_delta_ppm,
+            max_abs_delta_ppm,
+            mean_abs_delta_ppm,
+            flip_rate_500k,
+            flip_rate_800k,
+            mean_input_tokens,
+        ) = if paired == 0 {
+            (None, None, None, None, None, None, None)
+        } else {
+            let denom = paired as f64;
+            (
+                Some(percentile_u32(&deltas, 0.50)),
+                Some(percentile_u32(&deltas, 0.95)),
+                deltas.last().copied(),
+                Some(deltas.iter().map(|&d| f64::from(d)).sum::<f64>() / denom),
+                Some((flips_500 as f64) / denom),
+                Some((flips_800 as f64) / denom),
+                Some(toks.iter().map(|&t| f64::from(t)).sum::<f64>() / denom),
+            )
+        };
         conditions.push(S3ConditionDelta {
             condition: label,
             paired_cases: paired,
-            p50_abs_delta_ppm: percentile_u32(&deltas, 0.50),
-            p95_abs_delta_ppm: percentile_u32(&deltas, 0.95),
-            max_abs_delta_ppm: deltas.last().copied().unwrap_or(0),
-            mean_abs_delta_ppm: mean_delta,
-            flip_rate_500k: (flips_500 as f64) / denom,
-            flip_rate_800k: (flips_800 as f64) / denom,
-            mean_input_tokens: mean_tok,
+            failed_calls,
+            p50_abs_delta_ppm,
+            p95_abs_delta_ppm,
+            max_abs_delta_ppm,
+            mean_abs_delta_ppm,
+            flip_rate_500k,
+            flip_rate_800k,
+            mean_input_tokens,
         });
     }
 
     Ok(S3ProviderSummary {
         provider: backend.provider(),
+        total_http_attempts: telemetry.total_attempts.load(Ordering::Relaxed),
+        retry_429_count: telemetry.retry_429.load(Ordering::Relaxed),
+        retry_other_count: telemetry.retry_other.load(Ordering::Relaxed),
+        baseline_failed_calls,
         baseline_mean_input_tokens: baseline_mean_tokens,
         conditions,
     })
@@ -869,6 +1017,9 @@ pub struct LiveSpikeConfig {
     pub passes: u8,
     pub s3_limit: usize,
     pub concurrency: usize,
+    pub max_requests: u32,
+    pub max_micro_usd: u64,
+    pub trust: VerifiedRepoTrust,
     pub gemini_key: Option<Secret>,
     pub typesafe_key: Option<Secret>,
 }
@@ -876,45 +1027,44 @@ pub struct LiveSpikeConfig {
 pub fn run_live_spike(
     cases: &[SpikeCase],
     out_dir: &Path,
-    cfg: LiveSpikeConfig,
+    mut cfg: LiveSpikeConfig,
 ) -> Result<LiveSpikeSummary, String> {
+    validate_unique_case_ids(cases)?;
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let mut s1 = Vec::new();
     let mut s3 = Vec::new();
     let s3_slice = &cases[..cases.len().min(cfg.s3_limit)];
 
-    if let Some(key) = cfg.gemini_key {
+    if let Some(key) = cfg.gemini_key.take() {
         let model = ModelPin::try_new("gemini-decision-1").map_err(|e| e.to_string())?;
         let backend = LiveBackend::Gemini(GeminiDecisionAdapter::production(key));
         let s1_rep = run_s1_for_backend(
             &backend,
             &model,
             cases,
-            cfg.passes,
-            cfg.concurrency,
+            &cfg,
             &out_dir.join("s1-gemini.records.jsonl"),
         )?;
         s1.push(s1_rep);
         if !s3_slice.is_empty() {
-            let s3_rep = run_s3_for_backend(&backend, &model, s3_slice, cfg.concurrency)?;
+            let s3_rep = run_s3_for_backend(&backend, &model, s3_slice, &cfg)?;
             s3.push(s3_rep);
         }
     }
 
-    if let Some(key) = cfg.typesafe_key {
+    if let Some(key) = cfg.typesafe_key.take() {
         let model = ModelPin::try_new("jev-1.14.0").map_err(|e| e.to_string())?;
         let backend = LiveBackend::TypeSafe(SystemOneAdapter::typesafe(key));
         let s1_rep = run_s1_for_backend(
             &backend,
             &model,
             cases,
-            cfg.passes,
-            cfg.concurrency,
+            &cfg,
             &out_dir.join("s1-typesafe.records.jsonl"),
         )?;
         s1.push(s1_rep);
         if !s3_slice.is_empty() {
-            let s3_rep = run_s3_for_backend(&backend, &model, s3_slice, cfg.concurrency)?;
+            let s3_rep = run_s3_for_backend(&backend, &model, s3_slice, &cfg)?;
             s3.push(s3_rep);
         }
     }
@@ -943,6 +1093,22 @@ mod tests {
             (500_000, GroundTruth::Clean),
         ];
         assert_eq!(compute_auroc(&tied), Some(0.5));
+    }
+
+    #[test]
+    fn duplicate_case_id_is_rejected_before_network_io() {
+        let c = SpikeCase {
+            case_id: "dup#1".into(),
+            group: "g".into(),
+            language: "rust".into(),
+            label: GroundTruth::Clean,
+            rule_id: RuleId::try_new("comment/contradicts-code").unwrap(),
+            question: "q?".into(),
+            state: "// ok\nfn f() {}".into(),
+            file_state: None,
+            security_probe: false,
+        };
+        assert!(validate_unique_case_ids(&[c.clone(), c]).is_err());
     }
 
     #[test]

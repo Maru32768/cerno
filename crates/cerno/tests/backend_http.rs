@@ -163,6 +163,17 @@ fn systemone_adapter_sends_bearer_header_and_parses_model_and_tokens() {
     );
 }
 
+#[expect(clippy::expect_used, reason = "test request builder helper")]
+fn sample_gemini_body() -> Vec<u8> {
+    let mut qs = BTreeMap::new();
+    qs.insert(
+        "q1".to_string(),
+        "Does comment contradict code?".to_string(),
+    );
+    let pin = ModelPin::try_new("gemini-decision-1").expect("valid pin");
+    build_gemini_request_body(&pin, "// doc\nfn f() {}", &qs).expect("valid body")
+}
+
 #[test]
 fn http_error_codes_classify_strictly_and_never_follow_redirects() {
     // 429 -> Retryable RateLimited preserving PermittedRequest
@@ -170,7 +181,11 @@ fn http_error_codes_classify_strictly_and_never_follow_redirects() {
     let adapter =
         GeminiDecisionAdapter::try_loopback_for_test(url429, Secret::try_new("k").unwrap())
             .unwrap();
-    let permitted = permit_for_test(ProviderKind::Gemini, "gemini-decision-1", b"{}".to_vec());
+    let permitted = permit_for_test(
+        ProviderKind::Gemini,
+        "gemini-decision-1",
+        sample_gemini_body(),
+    );
     let err = adapter
         .ask(permitted, Instant::now() + Duration::from_secs(5))
         .unwrap_err();
@@ -183,7 +198,7 @@ fn http_error_codes_classify_strictly_and_never_follow_redirects() {
     ));
     assert!(h429.join().is_ok());
 
-    // 400 safety block -> Terminal Unjudgeable(ProviderDeclined)
+    // 400 structured safety block -> Terminal Unjudgeable(ProviderDeclined)
     let (url400s, h400s) = spawn_one_shot_server(
         "400 Bad Request",
         "",
@@ -192,7 +207,11 @@ fn http_error_codes_classify_strictly_and_never_follow_redirects() {
     let adapter =
         GeminiDecisionAdapter::try_loopback_for_test(url400s, Secret::try_new("k").unwrap())
             .unwrap();
-    let permitted = permit_for_test(ProviderKind::Gemini, "gemini-decision-1", b"{}".to_vec());
+    let permitted = permit_for_test(
+        ProviderKind::Gemini,
+        "gemini-decision-1",
+        sample_gemini_body(),
+    );
     let err = adapter
         .ask(permitted, Instant::now() + Duration::from_secs(5))
         .unwrap_err();
@@ -204,13 +223,20 @@ fn http_error_codes_classify_strictly_and_never_follow_redirects() {
     ));
     assert!(h400s.join().is_ok());
 
-    // 400 malformed -> Terminal Defect(RequestRejected)
-    let (url400d, h400d) =
-        spawn_one_shot_server("400 Bad Request", "", r#"{"error":"invalid schema"}"#);
+    // 400 INVALID_ARGUMENT whose free-text message mentions "safety" -> Defect(RequestRejected), NOT ProviderDeclined
+    let (url400msg, h400msg) = spawn_one_shot_server(
+        "400 Bad Request",
+        "",
+        r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"invalid safety setting parameter"}}"#,
+    );
     let adapter =
-        GeminiDecisionAdapter::try_loopback_for_test(url400d, Secret::try_new("k").unwrap())
+        GeminiDecisionAdapter::try_loopback_for_test(url400msg, Secret::try_new("k").unwrap())
             .unwrap();
-    let permitted = permit_for_test(ProviderKind::Gemini, "gemini-decision-1", b"{}".to_vec());
+    let permitted = permit_for_test(
+        ProviderKind::Gemini,
+        "gemini-decision-1",
+        sample_gemini_body(),
+    );
     let err = adapter
         .ask(permitted, Instant::now() + Duration::from_secs(5))
         .unwrap_err();
@@ -220,7 +246,7 @@ fn http_error_codes_classify_strictly_and_never_follow_redirects() {
             cause: Cause::Defect(DefectCause::RequestRejected),
         }
     ));
-    assert!(h400d.join().is_ok());
+    assert!(h400msg.join().is_ok());
 
     // 302 redirect -> never followed (`max_redirects(0)`), returns Terminal RequestRejected
     let (url302, h302) = spawn_one_shot_server(
@@ -231,7 +257,11 @@ fn http_error_codes_classify_strictly_and_never_follow_redirects() {
     let adapter =
         GeminiDecisionAdapter::try_loopback_for_test(url302, Secret::try_new("k").unwrap())
             .unwrap();
-    let permitted = permit_for_test(ProviderKind::Gemini, "gemini-decision-1", b"{}".to_vec());
+    let permitted = permit_for_test(
+        ProviderKind::Gemini,
+        "gemini-decision-1",
+        sample_gemini_body(),
+    );
     let err = adapter
         .ask(permitted, Instant::now() + Duration::from_secs(5))
         .unwrap_err();
@@ -245,20 +275,128 @@ fn http_error_codes_classify_strictly_and_never_follow_redirects() {
 }
 
 #[test]
-fn loopback_constructors_reject_non_loopback_hosts() {
-    assert!(
-        GeminiDecisionAdapter::try_loopback_for_test(
-            "https://evil.example.com/v1beta/decisions".into(),
-            Secret::try_new("k").unwrap()
-        )
-        .is_none()
+fn rejects_model_mismatch_question_id_mismatch_and_out_of_range_scores() {
+    // Mismatched model in body is rejected BEFORE touching the network.
+    let adapter = GeminiDecisionAdapter::try_loopback_for_test(
+        "http://127.0.0.1:1/unreachable".into(),
+        Secret::try_new("k").unwrap(),
+    )
+    .unwrap();
+    let wrong_model_body =
+        br#"{"model":"other-model-v2","input":"x","questions":{"q1":{"type":"noul","instructions":"?"}}}"#
+            .to_vec();
+    let permitted = permit_for_test(ProviderKind::Gemini, "gemini-decision-1", wrong_model_body);
+    let err = adapter
+        .ask(permitted, Instant::now() + Duration::from_secs(5))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BackendCallError::Terminal {
+            cause: Cause::Defect(DefectCause::InvariantBroken),
+        }
+    ));
+
+    // Response with mismatched question ID is rejected as InvariantBroken.
+    let (url_qid, h_qid) = spawn_one_shot_server(
+        "200 OK",
+        "",
+        r#"{"answers":{"wrong_id":{"type":"noul","noul":0.50}},"usage":{"total_input_tokens":10}}"#,
     );
-    assert!(
-        SystemOneAdapter::try_local_loopback("https://evil.example.com/v1/systemone".into())
-            .is_none()
+    let adapter =
+        GeminiDecisionAdapter::try_loopback_for_test(url_qid, Secret::try_new("k").unwrap())
+            .unwrap();
+    let permitted = permit_for_test(
+        ProviderKind::Gemini,
+        "gemini-decision-1",
+        sample_gemini_body(),
     );
+    let err = adapter
+        .ask(permitted, Instant::now() + Duration::from_secs(5))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BackendCallError::Terminal {
+            cause: Cause::Defect(DefectCause::InvariantBroken),
+        }
+    ));
+    assert!(h_qid.join().is_ok());
+
+    // Gemini out-of-range score (1.0 > 0.99) is rejected as InvariantBroken.
+    let (url_oor, h_oor) = spawn_one_shot_server(
+        "200 OK",
+        "",
+        r#"{"answers":{"q1":{"type":"noul","noul":1.0}},"usage":{"total_input_tokens":10}}"#,
+    );
+    let adapter =
+        GeminiDecisionAdapter::try_loopback_for_test(url_oor, Secret::try_new("k").unwrap())
+            .unwrap();
+    let permitted = permit_for_test(
+        ProviderKind::Gemini,
+        "gemini-decision-1",
+        sample_gemini_body(),
+    );
+    let err = adapter
+        .ask(permitted, Instant::now() + Duration::from_secs(5))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BackendCallError::Terminal {
+            cause: Cause::Defect(DefectCause::InvariantBroken),
+        }
+    ));
+    assert!(h_oor.join().is_ok());
+
+    // Explicit `"type":"refusal"` yields ProviderDeclined; missing `noul` without refusal yields InvariantBroken.
+    let (url_ref, h_ref) = spawn_one_shot_server(
+        "200 OK",
+        "",
+        r#"{"answers":{"q1":{"type":"refusal"}},"usage":{"total_input_tokens":10}}"#,
+    );
+    let adapter =
+        GeminiDecisionAdapter::try_loopback_for_test(url_ref, Secret::try_new("k").unwrap())
+            .unwrap();
+    let permitted = permit_for_test(
+        ProviderKind::Gemini,
+        "gemini-decision-1",
+        sample_gemini_body(),
+    );
+    let err = adapter
+        .ask(permitted, Instant::now() + Duration::from_secs(5))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BackendCallError::Terminal {
+            cause: Cause::Unjudgeable(UnjudgeableReason::ProviderDeclined),
+        }
+    ));
+    assert!(h_ref.join().is_ok());
+}
+
+#[test]
+fn loopback_constructors_reject_non_loopback_hosts_and_userinfo_spoofing() {
+    for bad in [
+        "https://evil.example.com/v1beta/decisions",
+        "http://127.0.0.1:80@evil.example.com/v1/systemone",
+        "http://localhost@evil.example.com:11434/v1/systemone",
+        "http://127.0.0.1.evil.com:11434/v1/systemone",
+        "https://127.0.0.1:11434/v1/systemone",
+        "http://127.0.0.1/no-port",
+    ] {
+        assert!(
+            GeminiDecisionAdapter::try_loopback_for_test(bad.into(), Secret::try_new("k").unwrap())
+                .is_none(),
+            "accepted forbidden loopback URL {bad}"
+        );
+        assert!(
+            SystemOneAdapter::try_local_loopback(bad.into()).is_none(),
+            "accepted forbidden local URL {bad}"
+        );
+    }
     assert!(
         SystemOneAdapter::try_local_loopback("http://127.0.0.1:11434/v1/systemone".into())
             .is_some()
+    );
+    assert!(
+        SystemOneAdapter::try_local_loopback("http://[::1]:11434/v1/systemone".into()).is_some()
     );
 }

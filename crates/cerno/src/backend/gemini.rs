@@ -102,7 +102,7 @@ impl GeminiDecisionAdapter {
                 cause: Cause::Defect(DefectCause::InvariantBroken),
             });
         }
-        let (_status, body_text) = execute_json_post(
+        let (expected_qids, body_text) = execute_json_post(
             &self.endpoint,
             Some(("x-goog-api-key", self.api_key.expose_str())),
             request,
@@ -116,7 +116,13 @@ impl GeminiDecisionAdapter {
             .usage
             .and_then(|u| u.total_input_tokens.or(u.total_tokens))
             .unwrap_or(0);
-        parse_noul_answers(parsed.answers, None, input_tokens)
+        parse_noul_answers(
+            parsed.answers,
+            &expected_qids,
+            ScoreRange::GEMINI_DECISION_1,
+            None,
+            input_tokens,
+        )
     }
 }
 

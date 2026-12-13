@@ -124,14 +124,20 @@ impl SystemOneAdapter {
             .as_ref()
             .map(|k| format!("Bearer {}", k.expose_str()));
         let auth_header = bearer.as_deref().map(|v| ("Authorization", v));
-        let (_status, body_text) =
+        let (expected_qids, body_text) =
             execute_json_post(&self.endpoint, auth_header, request, deadline)?;
         let parsed: SystemOneResponse =
             serde_json::from_str(&body_text).map_err(|_| BackendCallError::Terminal {
                 cause: Cause::Defect(DefectCause::InvariantBroken),
             })?;
         let input_tokens = parsed.usage.map_or(0, |u| u.input_tokens);
-        parse_noul_answers(parsed.answers, parsed.model, input_tokens)
+        parse_noul_answers(
+            parsed.answers,
+            &expected_qids,
+            ScoreRange::SYSTEM_ONE,
+            parsed.model,
+            input_tokens,
+        )
     }
 }
 
