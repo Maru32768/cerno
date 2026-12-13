@@ -436,16 +436,18 @@ fn preceding_attached_attributes<'a>(
     attrs
 }
 
-/// Extracts a stable symbol name (including enclosing `impl`/class qualification when present)
-/// for unambiguous before/after pairing.
+/// Extracts a stable symbol name (including enclosing `impl`/class/function qualification when present)
+/// for unambiguous before/after pairing. Statement-level anchors inherit their enclosing item name.
 fn extract_symbol_name(node: Node<'_>, bytes: &[u8], lang: Language) -> Option<String> {
     let target = unwrap_ts_export(node, lang);
-    let own_name = direct_declaration_name(target, bytes, lang)?;
-    if let Some(container) = find_enclosing_container_name(node, bytes, lang) {
-        Some(format!("{container}::{own_name}"))
-    } else {
-        Some(own_name)
+    if let Some(own_name) = direct_declaration_name(target, bytes, lang) {
+        return if let Some(container) = find_enclosing_container_name(node, bytes, lang) {
+            Some(format!("{container}::{own_name}"))
+        } else {
+            Some(own_name)
+        };
     }
+    find_enclosing_container_name(node, bytes, lang)
 }
 
 fn unwrap_ts_export<'a>(node: Node<'a>, lang: Language) -> Node<'a> {
@@ -509,7 +511,7 @@ fn find_enclosing_container_name(node: Node<'_>, bytes: &[u8], lang: Language) -
                 {
                     return Some(t.trim().to_string());
                 }
-                if matches!(parent.kind(), "trait_item" | "mod_item")
+                if matches!(parent.kind(), "function_item" | "trait_item" | "mod_item")
                     && let Some(n) = parent.child_by_field_name("name")
                     && let Ok(t) = n.utf8_text(bytes)
                 {
@@ -519,7 +521,11 @@ fn find_enclosing_container_name(node: Node<'_>, bytes: &[u8], lang: Language) -
             Language::TypeScript | Language::Tsx => {
                 if matches!(
                     parent.kind(),
-                    "class_declaration" | "abstract_class_declaration" | "interface_declaration"
+                    "function_declaration"
+                        | "method_definition"
+                        | "class_declaration"
+                        | "abstract_class_declaration"
+                        | "interface_declaration"
                 ) && let Some(n) = parent.child_by_field_name("name")
                     && let Ok(t) = n.utf8_text(bytes)
                 {

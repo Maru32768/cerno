@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use cerno::check::run_check;
 use cerno::cli::{Cli, Command};
 use cerno::output::{emit_diag, write_stdout_line};
+use cerno::resolve::run_resolve;
 use cerno_kernel::authority::Authority;
 use cerno_kernel::diag::DiagCode;
 use cerno_kernel::exit::ExitStatus;
@@ -64,6 +65,27 @@ fn run() -> ExitStatus {
                 return ExitStatus::Internal;
             };
             let exec = run_check(&cwd, &opts);
+            if let Some(code) = exec.diag {
+                emit_diag(code);
+            }
+            if let Some(line) = exec.stdout
+                && write_stdout_line(&line).is_err()
+            {
+                emit_diag(DiagCode::InternalDefect);
+                return ExitStatus::Internal;
+            }
+            exec.status
+        }
+        Some(Command::Resolve(args)) => {
+            let Some(opts) = args.into_options() else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(cwd) = env::current_dir() else {
+                emit_diag(DiagCode::InternalDefect);
+                return ExitStatus::Internal;
+            };
+            let exec = run_resolve(&cwd, &opts);
             if let Some(code) = exec.diag {
                 emit_diag(code);
             }

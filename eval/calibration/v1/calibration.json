@@ -1,0 +1,98 @@
+{
+  "schema": "cerno.calibration.v1",
+  "dataset_split": "calibration",
+  "rules": [
+    {
+      "provider": "Gemini",
+      "model": "gemini-decision-1",
+      "rule_id": "comment/contradicts-code",
+      "rule_digest_hex": "d47436716d4d2d6d4a0b520fd90aa70c033fdec4d789ee44b7714e29e061c212",
+      "score_range": {
+        "floor": 10000,
+        "ceil": 990000
+      },
+      "wobble_ppm": 0,
+      "alpha_clean": 0.01,
+      "alpha_defect": 0.05,
+      "n_clean": 100,
+      "n_defect": 40,
+      "pass_below_ppm": 790846,
+      "flag_at_ppm": 837115,
+      "automation_capped": false,
+      "ceiling_clean_contamination": 0.0,
+      "empirical_fpr": 0.01,
+      "empirical_recall": 0.925,
+      "empirical_escalate_rate": 0.014285714285714285,
+      "promoted_severity": "Standard"
+    },
+    {
+      "provider": "Gemini",
+      "model": "gemini-decision-1",
+      "rule_id": "comment/restates-code",
+      "rule_digest_hex": "97943a0197bf599a1826761dea11a87fb79235ef056531a0e65c4cd17ca46bd8",
+      "score_range": {
+        "floor": 10000,
+        "ceil": 990000
+      },
+      "wobble_ppm": 0,
+      "alpha_clean": 0.01,
+      "alpha_defect": 0.05,
+      "n_clean": 100,
+      "n_defect": 40,
+      "pass_below_ppm": 558136,
+      "flag_at_ppm": 558136,
+      "automation_capped": false,
+      "ceiling_clean_contamination": 0.0,
+      "empirical_fpr": 0.0,
+      "empirical_recall": 1.0,
+      "empirical_escalate_rate": 0.0,
+      "promoted_severity": "Standard"
+    },
+    {
+      "provider": "TypeSafe",
+      "model": "jev-1.14.0",
+      "rule_id": "comment/contradicts-code",
+      "rule_digest_hex": "d47436716d4d2d6d4a0b520fd90aa70c033fdec4d789ee44b7714e29e061c212",
+      "score_range": {
+        "floor": 0,
+        "ceil": 1000000
+      },
+      "wobble_ppm": 70000,
+      "alpha_clean": 0.01,
+      "alpha_defect": 0.05,
+      "n_clean": 100,
+      "n_defect": 40,
+      "pass_below_ppm": 640000,
+      "flag_at_ppm": 640000,
+      "automation_capped": false,
+      "ceiling_clean_contamination": 0.0,
+      "empirical_fpr": 0.0,
+      "empirical_recall": 1.0,
+      "empirical_escalate_rate": 0.0,
+      "promoted_severity": "Standard"
+    },
+    {
+      "provider": "TypeSafe",
+      "model": "jev-1.14.0",
+      "rule_id": "comment/restates-code",
+      "rule_digest_hex": "97943a0197bf599a1826761dea11a87fb79235ef056531a0e65c4cd17ca46bd8",
+      "score_range": {
+        "floor": 0,
+        "ceil": 1000000
+      },
+      "wobble_ppm": 70000,
+      "alpha_clean": 0.01,
+      "alpha_defect": 0.05,
+      "n_clean": 100,
+      "n_defect": 40,
+      "pass_below_ppm": 640000,
+      "flag_at_ppm": 640000,
+      "automation_capped": false,
+      "ceiling_clean_contamination": 0.0,
+      "empirical_fpr": 0.0,
+      "empirical_recall": 1.0,
+      "empirical_escalate_rate": 0.0,
+      "promoted_severity": "Standard"
+    }
+  ]
+}

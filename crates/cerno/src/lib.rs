@@ -1,10 +1,13 @@
 pub mod backend;
+pub mod calibration;
 pub mod check;
 pub mod cli;
 pub mod git;
 pub mod ledger;
 pub mod output;
 pub mod policy;
+pub mod resolve;
 pub mod rules;
 pub mod runner;
+pub mod sarif;
 pub mod trust;

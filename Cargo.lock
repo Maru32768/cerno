@@ -191,6 +191,7 @@ name = "cerno-eval"
 version = "0.1.0"
 dependencies = [
  "cerno",
+ "cerno-extract",
  "cerno-kernel",
  "clap",
  "serde",

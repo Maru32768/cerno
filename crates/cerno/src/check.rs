@@ -22,8 +22,10 @@ use cerno_kernel::review::{HandoffTrigger, ReviewPacket};
 use cerno_kernel::tally::{CaseTally, CommentTally, ExcludeReason};
 use serde::Serialize;
 
+use crate::calibration::resolve_rule_band;
 use crate::git::{
-    ChangedFilePayload, GitError, RESOLUTIONS_REL_PATH, collect_base, collect_staged,
+    ChangedFilePayload, GitError, POLICY_REL_PATH, RESOLUTIONS_REL_PATH, collect_base,
+    collect_staged,
 };
 use crate::ledger::ResolutionLedger;
 use crate::policy::RepoPolicy;
@@ -31,6 +33,9 @@ use crate::rules::{RuleSpec, builtin_comment_rules};
 use crate::runner::{
     LiveExecutionParams, RunMetrics, RunnerError, RuntimeEnv, SubjectScoresResult, SubjectWorkItem,
     execute_live_batch,
+};
+use crate::sarif::{
+    compute_changed_after_lines, render_sarif, sanitize_untrusted_text, select_pr_primary_span,
 };
 use crate::trust::resolve_user_trust;
 
@@ -50,12 +55,14 @@ pub enum CheckTarget {
 pub enum OutputFormat {
     Human,
     Json,
+    Sarif,
 }
 
 #[derive(Clone, Debug)]
 pub struct CheckOptions {
     pub target: CheckTarget,
     pub format: OutputFormat,
+    pub output: Option<PathBuf>,
     pub blind_packets: Option<PathBuf>,
     pub on_unjudgeable: UnjudgeablePolicy,
     pub offline: bool,
@@ -73,6 +80,7 @@ impl CheckOptions {
         Self {
             target,
             format,
+            output: None,
             blind_packets: None,
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
             offline: false,
@@ -94,6 +102,9 @@ pub struct CaseReport {
     pub owner_symbol: Option<String>,
     pub start_line: u32,
     pub end_line: u32,
+    /// Changed code span inside the anchor when the comment itself was untouched (SARIF PR primary location).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_diff_span: Option<(u32, u32)>,
     pub outcome: UnitOutcome,
     pub risk_features: Vec<RiskFeature>,
     pub remediation_hint: &'static str,
@@ -149,6 +160,7 @@ fn push_indeterminate_case(
         owner_symbol: None,
         start_line,
         end_line,
+        primary_diff_span: None,
         outcome: UnitOutcome::Indeterminate {
             cause,
             severity: rule.severity,
@@ -224,7 +236,12 @@ fn render_human(report: &CheckReport) -> String {
         report.case_tally.defect,
     ));
     for c in &report.cases {
-        let sym = c.owner_symbol.as_deref().unwrap_or("<redacted-or-anon>");
+        let sym = c
+            .owner_symbol
+            .as_deref()
+            .map(sanitize_untrusted_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "<redacted-or-anon>".to_string());
         lines.push(format!(
             "  {}:{}-{} [{}] {} ({})",
             c.path.as_str(),
@@ -295,11 +312,22 @@ fn paths_target_same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Prevents `--blind-packets` from overwriting the read-only `.cerno/resolutions.jsonl` ledger (ADR-0005 §3).
-fn targets_resolution_ledger(cwd: &Path, repo_root: &Path, packet_path: &Path) -> bool {
-    let resolved_target = resolve_path_for_comparison(cwd, packet_path);
+/// Prevents `--blind-packets` or `--output` from overwriting protected repository config/ledger files (ADR-0005 §3).
+fn targets_protected_repo_file(cwd: &Path, repo_root: &Path, target_path: &Path) -> bool {
+    let resolved_target = resolve_path_for_comparison(cwd, target_path);
     let resolved_ledger = resolve_path_for_comparison(repo_root, Path::new(RESOLUTIONS_REL_PATH));
+    let resolved_policy = resolve_path_for_comparison(repo_root, Path::new(POLICY_REL_PATH));
     paths_target_same_file(&resolved_target, &resolved_ledger)
+        || paths_target_same_file(&resolved_target, &resolved_policy)
+}
+
+fn write_text_output_file(path: &Path, content: &str) -> Result<(), ()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|_| ())?;
+    }
+    fs::write(path, content.as_bytes()).map_err(|_| ())
 }
 
 fn write_blind_packets_file(path: &Path, packets: &[ReviewPacket]) -> Result<(), ()> {
@@ -320,20 +348,6 @@ fn next_action_label(status: ExitStatus) -> &'static str {
         ExitStatus::Incomplete => "run_independent_review_or_enable_authority",
         ExitStatus::Internal => "inspect_internal_defect",
     }
-}
-
-fn format_rule_instructions(rule: &RuleSpec) -> String {
-    if rule.criteria.is_empty() {
-        return rule.question.to_string();
-    }
-    let mut out = String::from(rule.question);
-    out.push_str("\nCriteria:\n");
-    for c in rule.criteria {
-        out.push_str("- ");
-        out.push_str(c);
-        out.push('\n');
-    }
-    out
 }
 
 fn select_transient_diag(cases: &[CaseReport]) -> Option<DiagCode> {
@@ -363,6 +377,7 @@ fn select_transient_diag(cases: &[CaseReport]) -> Option<DiagCode> {
 
 struct PendingSubject {
     subject: CommentSubject,
+    primary_diff_span: Option<(u32, u32)>,
     path_denied: bool,
     secret_suspected: bool,
     risk_features: Vec<RiskFeature>,
@@ -409,7 +424,16 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
     };
 
     if let Some(packet_path) = &opts.blind_packets
-        && targets_resolution_ledger(cwd, &snapshot.repo_root, packet_path)
+        && targets_protected_repo_file(cwd, &snapshot.repo_root, packet_path)
+    {
+        return CheckExecution {
+            status: ExitStatus::UsageOrConfig,
+            diag: Some(DiagCode::ConfigInvalid),
+            stdout: None,
+        };
+    }
+    if let Some(output_path) = &opts.output
+        && targets_protected_repo_file(cwd, &snapshot.repo_root, output_path)
     {
         return CheckExecution {
             status: ExitStatus::UsageOrConfig,
@@ -647,8 +671,14 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
 
                 let path_denied = is_denied_secret_path(changed.path.as_str())
                     || repo_policy.is_extra_denied(changed.path.as_str());
+                let changed_lines = compute_changed_after_lines(before.as_deref(), after);
 
                 for subject in diff.selected {
+                    let primary_diff_span = select_pr_primary_span(
+                        subject.comment_span,
+                        subject.anchor_span,
+                        &changed_lines,
+                    );
                     if !seen_content_digests.insert(subject.content_digest()) {
                         duplicate_input_subjects += 1;
                     }
@@ -682,6 +712,7 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
                                 owner_symbol: safe_owner_symbol.clone(),
                                 start_line: subject.comment_span.start_line,
                                 end_line: subject.comment_span.end_line,
+                                primary_diff_span,
                                 outcome: UnitOutcome::Resolved {
                                     kind: res.kind,
                                     severity: rule.severity,
@@ -697,6 +728,7 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
                     if !unresolved_rules.is_empty() {
                         pending_subjects.push(PendingSubject {
                             subject,
+                            primary_diff_span,
                             path_denied,
                             secret_suspected,
                             risk_features,
@@ -726,7 +758,7 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
             let mut questions = BTreeMap::new();
             for &(rule_idx, _) in &p.unresolved_rules {
                 let rule = &rules[rule_idx];
-                questions.insert(rule.id.as_str().to_string(), format_rule_instructions(rule));
+                questions.insert(rule.id.as_str().to_string(), rule.format_instructions());
             }
             let state_snippet = format!(
                 "{}\n{}",
@@ -752,6 +784,19 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
             deadline,
             duplicate_input_subjects,
         };
+        let mut rule_bands = Vec::with_capacity(rules.len());
+        for rule in &rules {
+            let Ok(bound) = resolve_rule_band(target.grant.provider(), target.grant.model(), rule)
+            else {
+                return CheckExecution {
+                    status: ExitStatus::UsageOrConfig,
+                    diag: Some(DiagCode::CalibrationBandInvalid),
+                    stdout: None,
+                };
+            };
+            rule_bands.push(bound.band);
+        }
+
         let batch_outcome = match execute_live_batch(&work_items, &params) {
             Ok(b) => b,
             Err(RunnerError::InvalidBand) => {
@@ -779,6 +824,7 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
 
             for &(rule_idx, premise_digest) in &p.unresolved_rules {
                 let rule = &rules[rule_idx];
+                let band = &rule_bands[rule_idx];
                 let observed = match subj_res {
                     Ok(scores) => scores
                         .get(rule.id.as_str())
@@ -786,8 +832,7 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
                         .ok_or(Cause::Defect(DefectCause::InvariantBroken)),
                     Err(cause) => Err(*cause),
                 };
-                let outcome =
-                    evaluate_gate(observed, &batch_outcome.band, rule.severity, risk_veto);
+                let outcome = evaluate_gate(observed, band, rule.severity, risk_veto);
 
                 match outcome {
                     UnitOutcome::Judged {
@@ -839,6 +884,7 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
                     owner_symbol: p.safe_owner_symbol.clone(),
                     start_line: p.subject.comment_span.start_line,
                     end_line: p.subject.comment_span.end_line,
+                    primary_diff_span: p.primary_diff_span,
                     outcome,
                     risk_features: p.risk_features.clone(),
                     remediation_hint: rule.remediation_hint,
@@ -891,6 +937,7 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
                     owner_symbol: p.safe_owner_symbol.clone(),
                     start_line: p.subject.comment_span.start_line,
                     end_line: p.subject.comment_span.end_line,
+                    primary_diff_span: p.primary_diff_span,
                     outcome: UnitOutcome::Indeterminate {
                         cause,
                         severity: rule.severity,
@@ -944,20 +991,6 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
         next: next_action_label(status),
     };
 
-    let stdout = match opts.format {
-        OutputFormat::Json => match serde_json::to_string(&report) {
-            Ok(s) => Some(s),
-            Err(_) => {
-                return CheckExecution {
-                    status: ExitStatus::Internal,
-                    diag: Some(DiagCode::InternalDefect),
-                    stdout: None,
-                };
-            }
-        },
-        OutputFormat::Human => Some(render_human(&report)),
-    };
-
     let diag = match status {
         ExitStatus::Internal => {
             if had_panic {
@@ -968,6 +1001,43 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
         }
         ExitStatus::Incomplete => select_transient_diag(&report.cases),
         ExitStatus::Ok | ExitStatus::Findings | ExitStatus::UsageOrConfig => None,
+    };
+
+    let rendered = match opts.format {
+        OutputFormat::Json => match serde_json::to_string(&report) {
+            Ok(s) => s,
+            Err(_) => {
+                return CheckExecution {
+                    status: ExitStatus::Internal,
+                    diag: Some(DiagCode::InternalDefect),
+                    stdout: None,
+                };
+            }
+        },
+        OutputFormat::Human => render_human(&report),
+        OutputFormat::Sarif => match render_sarif(&report, &rules, opts.on_unjudgeable, diag) {
+            Ok(s) => s,
+            Err(_) => {
+                return CheckExecution {
+                    status: ExitStatus::Internal,
+                    diag: Some(DiagCode::InternalDefect),
+                    stdout: None,
+                };
+            }
+        },
+    };
+
+    let stdout = if let Some(output_path) = &opts.output {
+        if write_text_output_file(output_path, &rendered).is_err() {
+            return CheckExecution {
+                status: ExitStatus::UsageOrConfig,
+                diag: Some(DiagCode::ConfigInvalid),
+                stdout: None,
+            };
+        }
+        None
+    } else {
+        Some(rendered)
     };
 
     CheckExecution {

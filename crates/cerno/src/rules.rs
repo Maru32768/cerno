@@ -37,6 +37,41 @@ impl RuleSpec {
             rule_digest,
         })
     }
+
+    /// Encodes a `RuleId` into a provider-safe wire question key (`1..=64` chars matching
+    /// `[A-Za-z0-9_-]+`, required by Gemini Decisions API which rejects `/` in `questions` keys).
+    pub fn wire_question_id(&self) -> String {
+        encode_wire_question_id(self.id.as_str())
+    }
+
+    pub fn format_instructions(&self) -> String {
+        if self.criteria.is_empty() {
+            return self.question.to_string();
+        }
+        let mut out = String::from(self.question);
+        out.push_str("\nCriteria:\n");
+        for c in self.criteria {
+            out.push_str("- ");
+            out.push_str(c);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Deterministic encoding of a rule ID into a `[A-Za-z0-9_-]{1,64}` wire question key.
+pub fn encode_wire_question_id(rule_id: &str) -> String {
+    let candidate = rule_id.replace('/', "__");
+    if (1..=64).contains(&candidate.len())
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        candidate
+    } else {
+        let digest = Digest256::from_parts("cerno.wire_qid.v1", &[rule_id.as_bytes()]);
+        format!("q_{}", &digest.to_hex()[..16])
+    }
 }
 
 /// Built-in MVP comment rules. Shipped as `Advisory` until calibrated and promoted (ADR-0005 §1).

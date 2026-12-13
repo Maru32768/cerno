@@ -61,6 +61,13 @@ struct RequestEnvelope {
     questions: BTreeMap<String, Box<RawValue>>,
 }
 
+fn is_valid_wire_question_id(qid: &str) -> bool {
+    (1..=64).contains(&qid.len())
+        && qid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Verifies that the JSON payload's `model` matches the authorized `ModelGrant` and extracts
 /// the exact set of requested question IDs before any bytes leave the process.
 pub(crate) fn validate_request_envelope(
@@ -71,7 +78,15 @@ pub(crate) fn validate_request_envelope(
     if parsed.model != request.grant().model().as_str() || parsed.questions.is_empty() {
         return Err(Cause::Defect(DefectCause::InvariantBroken));
     }
-    Ok(parsed.questions.into_keys().collect())
+    let mut qids = BTreeSet::new();
+    for k in parsed.questions.into_keys() {
+        // Gemini Decisions API strictly enforces `1..=64` chars matching `[A-Za-z0-9_-]+`.
+        if !is_valid_wire_question_id(&k) {
+            return Err(Cause::Defect(DefectCause::InvariantBroken));
+        }
+        qids.insert(k);
+    }
+    Ok(qids)
 }
 
 #[derive(Deserialize)]

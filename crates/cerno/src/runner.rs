@@ -23,6 +23,7 @@ use crate::backend::BackendCallError;
 use crate::backend::gemini::{GeminiDecisionAdapter, build_gemini_request_body};
 use crate::backend::secret::Secret;
 use crate::backend::systemone::{SystemOneAdapter, build_systemone_request_body};
+use crate::rules::encode_wire_question_id;
 use crate::trust::AuthorizedTarget;
 
 /// Environment snapshot read once at the CLI boundary (`AGENTS.md` / Edition 2024 safe).
@@ -277,6 +278,7 @@ pub fn execute_live_batch(
         path_denied: bool,
         secret_suspected: bool,
         est_micro_usd: u64,
+        wire_to_rule: BTreeMap<String, String>,
         initial_req: PermittedRequest,
     }
 
@@ -285,7 +287,28 @@ pub fn execute_live_batch(
     let mut initial_budget = BudgetState::new();
 
     for item in work_items {
-        let body = match adapter.build_body(params.target, &item.state_snippet, &item.questions) {
+        let mut wire_questions = BTreeMap::new();
+        let mut wire_to_rule = BTreeMap::new();
+        let mut wire_collision = false;
+        for (rule_id, instructions) in &item.questions {
+            let wire_id = encode_wire_question_id(rule_id);
+            if wire_to_rule
+                .insert(wire_id.clone(), rule_id.clone())
+                .is_some()
+            {
+                wire_collision = true;
+                break;
+            }
+            wire_questions.insert(wire_id, instructions.clone());
+        }
+        if wire_collision {
+            preflight_results.insert(
+                item.subject_idx,
+                Err(Cause::Defect(DefectCause::InvariantBroken)),
+            );
+            continue;
+        }
+        let body = match adapter.build_body(params.target, &item.state_snippet, &wire_questions) {
             Ok(b) => b,
             Err(_) => {
                 preflight_results.insert(
@@ -310,6 +333,7 @@ pub fn execute_live_batch(
                     path_denied: item.path_denied,
                     secret_suspected: item.secret_suspected,
                     est_micro_usd,
+                    wire_to_rule,
                     initial_req,
                 });
             }
@@ -401,11 +425,19 @@ pub fn execute_live_batch(
                                 }
                                 input_tokens_total
                                     .fetch_add(u64::from(batch.input_tokens), Ordering::Relaxed);
-                                let scores = batch
-                                    .answers
-                                    .into_iter()
-                                    .map(|(k, (_, score))| (k, score))
-                                    .collect();
+                                let mut scores = BTreeMap::new();
+                                let mut unmapped = false;
+                                for (wire_id, (_, score)) in batch.answers {
+                                    if let Some(rule_id) = item.wire_to_rule.get(&wire_id) {
+                                        scores.insert(rule_id.clone(), score);
+                                    } else {
+                                        unmapped = true;
+                                        break;
+                                    }
+                                }
+                                if unmapped {
+                                    break Err(Cause::Defect(DefectCause::InvariantBroken));
+                                }
                                 break Ok(scores);
                             }
                             Err(BackendCallError::Terminal { cause }) => {

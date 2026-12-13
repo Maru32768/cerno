@@ -33,6 +33,22 @@ impl DiagCode {
         Self::InternalPanic,
     ];
 
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ConfigInvalid => "E200",
+            Self::CalibrationBandInvalid => "E201",
+            Self::OfflineModeActive => "E300",
+            Self::ProviderTransportFailed => "E301",
+            Self::ProviderRateLimited => "E302",
+            Self::ProviderCredentialsRejected => "E303",
+            Self::BudgetLimitReached => "E304",
+            Self::DeadlineReached => "E305",
+            Self::AutomationCappedOnRule => "W100",
+            Self::InternalDefect => "E400",
+            Self::InternalPanic => "E401",
+        }
+    }
+
     pub const fn as_static_str(self) -> &'static str {
         match self {
             Self::ConfigInvalid => "cerno[E200]: invalid configuration or arguments",

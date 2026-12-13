@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 cerno = { workspace = true }
+cerno-extract = { workspace = true }
 cerno-kernel = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }

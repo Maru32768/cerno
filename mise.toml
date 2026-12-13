@@ -26,6 +26,17 @@ run = [
 description = "Run offline evaluation harness on bundled smoke fixture"
 run = "cargo run -p cerno-eval -- metrics --records eval/fixtures/smoke/records.jsonl --labels eval/fixtures/smoke/labels.jsonl --pass-below 200000 --flag-at 850000 --wobble 25000 --range gemini"
 
+[tasks.eval-anchoring]
+description = "Verify 2-language (Rust + TS/TSX) anchoring accuracy >= 95%"
+run = "cargo run -p cerno-eval -- anchoring-eval --dataset eval/datasets/v1/anchoring.jsonl --min-accuracy 0.95"
+
+[tasks.eval-t2]
+description = "Run T2 100% Replay Coverage Gate on committed v1 calibration records (offline)"
+run = [
+    "cargo run -p cerno-eval -- t2-gate --dataset eval/datasets/v1/calibration.jsonl --records eval/calibration/v1/gemini-decision-1.records.jsonl --manifest eval/calibration/v1/calibration.json --provider gemini --model gemini-decision-1",
+    "cargo run -p cerno-eval -- t2-gate --dataset eval/datasets/v1/calibration.jsonl --records eval/calibration/v1/jev-1.14.0.records.jsonl --manifest eval/calibration/v1/calibration.json --provider typesafe --model jev-1.14.0",
+]
+
 [tasks.bench]
 description = "Measure release binary direct-launch wall-clock startup latency (5 warmup + 100 runs)"
 run = [

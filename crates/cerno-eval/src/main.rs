@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::panic;
@@ -7,13 +8,18 @@ use std::time::Instant;
 
 use cerno::backend::secret::Secret;
 use cerno::output::{emit_diag, write_stdout_line};
+use cerno::rules::builtin_comment_rules;
 use cerno_eval::spike::{LiveSpikeConfig, SpikeCase, run_live_spike};
+use cerno_eval::v3::{
+    AnchoringCase, CalibrationManifest, DatasetCase, LiveDatasetConfig, evaluate_anchoring,
+    evaluate_canary_drift, mondrian_calibrate_rule, record_dataset_live, run_t2_coverage_gate,
+};
 use cerno_eval::{EvalLabel, evaluate_replay, load_jsonl};
-use cerno_kernel::authority::VerifiedRepoTrust;
+use cerno_kernel::authority::{ProviderKind, VerifiedRepoTrust};
 use cerno_kernel::diag::DiagCode;
 use cerno_kernel::exit::ExitStatus;
 use cerno_kernel::gate::GateBand;
-use cerno_kernel::primitives::{PpmDelta, Score, ScoreRange};
+use cerno_kernel::primitives::{ModelPin, PpmDelta, Score, ScoreRange};
 use cerno_kernel::record::EvalRecord;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -33,6 +39,21 @@ struct EvalCli {
 enum RangePreset {
     Gemini,
     Systemone,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum ProviderPreset {
+    Gemini,
+    Typesafe,
+}
+
+impl From<ProviderPreset> for ProviderKind {
+    fn from(p: ProviderPreset) -> Self {
+        match p {
+            ProviderPreset::Gemini => Self::Gemini,
+            ProviderPreset::Typesafe => Self::TypeSafe,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -79,6 +100,89 @@ enum EvalCommand {
         max_requests: u32,
         #[arg(long, default_value_t = 5_000_000)]
         max_micro_usd: u64,
+        #[arg(long)]
+        allow_live_egress: bool,
+        #[arg(long)]
+        paid_tier_confirmed: bool,
+    },
+    /// Evaluate 2-language (Rust + TS/TSX) comment anchoring accuracy against ground truth.
+    AnchoringEval {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long, default_value_t = 0.95)]
+        min_accuracy: f64,
+    },
+    /// Record live System 1 scores for a DatasetCase JSONL file using current compiled rules.
+    RecordDataset {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, value_enum)]
+        provider: ProviderPreset,
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value_t = 6)]
+        concurrency: usize,
+        #[arg(long, default_value_t = 1000)]
+        max_requests: u32,
+        #[arg(long, default_value_t = 2_000_000)]
+        max_micro_usd: u64,
+        #[arg(long)]
+        allow_live_egress: bool,
+        #[arg(long)]
+        paid_tier_confirmed: bool,
+    },
+    /// Run Mondrian split-conformal calibration over recorded dataset observations.
+    Calibrate {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        records: PathBuf,
+        #[arg(long, value_enum)]
+        provider: ProviderPreset,
+        #[arg(long)]
+        model: String,
+        #[arg(long, default_value_t = 0)]
+        wobble: u32,
+        #[arg(long, default_value_t = 0.01)]
+        alpha_clean: f64,
+        #[arg(long, default_value_t = 0.05)]
+        alpha_defect: f64,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Enforce T2 100% Replay Coverage Gate against current compiled rule digests.
+    T2Gate {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        records: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, value_enum)]
+        provider: ProviderPreset,
+        #[arg(long)]
+        model: String,
+    },
+    /// Detect silent model version drift against a 32-case canary baseline (offline or live).
+    Drift {
+        #[arg(long)]
+        baseline: PathBuf,
+        #[arg(long)]
+        candidate: Option<PathBuf>,
+        #[arg(long)]
+        canary: Option<PathBuf>,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        provider: Option<ProviderPreset>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value_t = 50_000)]
+        max_delta_ppm: u32,
+        #[arg(long, default_value_t = 0)]
+        max_flips: u64,
         #[arg(long)]
         allow_live_egress: bool,
         #[arg(long)]
@@ -300,6 +404,372 @@ fn run() -> ExitStatus {
                 Err(_) => {
                     emit_diag(DiagCode::ConfigInvalid);
                     ExitStatus::UsageOrConfig
+                }
+            }
+        }
+        EvalCommand::AnchoringEval {
+            dataset,
+            min_accuracy,
+        } => {
+            let Ok(cases): Result<Vec<AnchoringCase>, _> = load_jsonl(&dataset) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let report = evaluate_anchoring(&cases);
+            let ok = report.accuracy >= min_accuracy
+                && report.rust_accuracy >= min_accuracy
+                && report.typescript_accuracy >= min_accuracy;
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) if write_stdout_line(&json).is_ok() => {
+                    if ok {
+                        ExitStatus::Ok
+                    } else {
+                        ExitStatus::Findings
+                    }
+                }
+                _ => {
+                    emit_diag(DiagCode::InternalDefect);
+                    ExitStatus::Internal
+                }
+            }
+        }
+        EvalCommand::RecordDataset {
+            dataset,
+            out,
+            provider,
+            model,
+            concurrency,
+            max_requests,
+            max_micro_usd,
+            allow_live_egress,
+            paid_tier_confirmed,
+        } => {
+            if !allow_live_egress || !paid_tier_confirmed {
+                emit_diag(DiagCode::OfflineModeActive);
+                return ExitStatus::Incomplete;
+            }
+            let Ok(canon) = fs::canonicalize(&dataset) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(cases): Result<Vec<DatasetCase>, _> = load_jsonl(&canon) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(model_pin) = ModelPin::try_new(model) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let kind: ProviderKind = provider.into();
+            let env_var = match kind {
+                ProviderKind::Gemini => "GEMINI_API_KEY",
+                ProviderKind::TypeSafe => "TYPESAFE_API_KEY",
+                _ => {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                }
+            };
+            let Some(api_key) = env::var(env_var).ok().and_then(|v| Secret::try_new(v).ok()) else {
+                emit_diag(DiagCode::ProviderCredentialsRejected);
+                return ExitStatus::Incomplete;
+            };
+            let trust = VerifiedRepoTrust {
+                repo_label: canon.display().to_string(),
+                local_path_verified: canon.is_file(),
+                remote_corroborated: paid_tier_confirmed,
+            };
+            match record_dataset_live(
+                &cases,
+                &out,
+                LiveDatasetConfig {
+                    provider: kind,
+                    model: model_pin,
+                    concurrency,
+                    max_requests,
+                    max_micro_usd,
+                    trust,
+                    api_key,
+                },
+            ) {
+                Ok(recs) => {
+                    let summary = serde_json::json!({
+                        "recorded": recs.len(),
+                        "out": out.display().to_string(),
+                    });
+                    if write_stdout_line(&summary.to_string()).is_ok() {
+                        ExitStatus::Ok
+                    } else {
+                        emit_diag(DiagCode::InternalDefect);
+                        ExitStatus::Internal
+                    }
+                }
+                Err(_) => {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    ExitStatus::UsageOrConfig
+                }
+            }
+        }
+        EvalCommand::Calibrate {
+            dataset,
+            records,
+            provider,
+            model,
+            wobble,
+            alpha_clean,
+            alpha_defect,
+            out,
+        } => {
+            let Ok(cases): Result<Vec<DatasetCase>, _> = load_jsonl(&dataset) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(recs): Result<Vec<EvalRecord>, _> = load_jsonl(&records) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(model_pin) = ModelPin::try_new(model) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(rules) = builtin_comment_rules() else {
+                emit_diag(DiagCode::InternalDefect);
+                return ExitStatus::Internal;
+            };
+            let kind: ProviderKind = provider.into();
+            let range = match kind {
+                ProviderKind::Gemini => ScoreRange::GEMINI_DECISION_1,
+                _ => ScoreRange::SYSTEM_ONE,
+            };
+            let mut calibrated = Vec::new();
+            for rule in &rules {
+                let Ok(band) = mondrian_calibrate_rule(
+                    rule,
+                    &cases,
+                    &recs,
+                    kind,
+                    &model_pin,
+                    range,
+                    wobble,
+                    alpha_clean,
+                    alpha_defect,
+                ) else {
+                    emit_diag(DiagCode::CalibrationBandInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                calibrated.push(band);
+            }
+            let manifest = CalibrationManifest {
+                schema: "cerno.calibration.v1".to_string(),
+                dataset_split: cases
+                    .first()
+                    .map_or_else(|| "calibration".to_string(), |c| c.split.clone()),
+                rules: calibrated,
+            };
+            let Ok(json) = serde_json::to_string_pretty(&manifest) else {
+                emit_diag(DiagCode::InternalDefect);
+                return ExitStatus::Internal;
+            };
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent()
+                    && fs::create_dir_all(parent).is_err()
+                {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                }
+                if fs::write(&out_path, format!("{json}\n")).is_err() {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                }
+            }
+            if write_stdout_line(&json).is_ok() {
+                ExitStatus::Ok
+            } else {
+                emit_diag(DiagCode::InternalDefect);
+                ExitStatus::Internal
+            }
+        }
+        EvalCommand::T2Gate {
+            dataset,
+            records,
+            manifest,
+            provider,
+            model,
+        } => {
+            let Ok(cases): Result<Vec<DatasetCase>, _> = load_jsonl(&dataset) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(recs): Result<Vec<EvalRecord>, _> = load_jsonl(&records) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(man_text) = fs::read_to_string(&manifest) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(man): Result<CalibrationManifest, _> = serde_json::from_str(&man_text) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(model_pin) = ModelPin::try_new(model) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(report) = run_t2_coverage_gate(&cases, &recs, &man, provider.into(), &model_pin)
+            else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let passed = report.total_expected > 0
+                && report.matched_digests == report.total_expected
+                && report.manifest_rule_digest_matches;
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) if write_stdout_line(&json).is_ok() => {
+                    if passed {
+                        ExitStatus::Ok
+                    } else {
+                        ExitStatus::Findings
+                    }
+                }
+                _ => {
+                    emit_diag(DiagCode::InternalDefect);
+                    ExitStatus::Internal
+                }
+            }
+        }
+        EvalCommand::Drift {
+            baseline,
+            candidate,
+            canary,
+            manifest,
+            provider,
+            model,
+            max_delta_ppm,
+            max_flips,
+            allow_live_egress,
+            paid_tier_confirmed,
+        } => {
+            let Ok(base_recs): Result<Vec<EvalRecord>, _> = load_jsonl(&baseline) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let cand_recs: Vec<EvalRecord> = if let Some(cand_path) = candidate {
+                let Ok(recs) = load_jsonl(&cand_path) else {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                recs
+            } else if let Some(canary_path) = canary {
+                if !allow_live_egress || !paid_tier_confirmed {
+                    emit_diag(DiagCode::OfflineModeActive);
+                    return ExitStatus::Incomplete;
+                }
+                let (Some(prov), Some(mod_str)) = (provider, model) else {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                let Ok(canon) = fs::canonicalize(&canary_path) else {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                let Ok(cases): Result<Vec<DatasetCase>, _> = load_jsonl(&canon) else {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                let Ok(model_pin) = ModelPin::try_new(mod_str) else {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                let kind: ProviderKind = prov.into();
+                let env_var = match kind {
+                    ProviderKind::Gemini => "GEMINI_API_KEY",
+                    ProviderKind::TypeSafe => "TYPESAFE_API_KEY",
+                    _ => {
+                        emit_diag(DiagCode::ConfigInvalid);
+                        return ExitStatus::UsageOrConfig;
+                    }
+                };
+                let Some(api_key) = env::var(env_var).ok().and_then(|v| Secret::try_new(v).ok())
+                else {
+                    emit_diag(DiagCode::ProviderCredentialsRejected);
+                    return ExitStatus::Incomplete;
+                };
+                let trust = VerifiedRepoTrust {
+                    repo_label: canon.display().to_string(),
+                    local_path_verified: canon.is_file(),
+                    remote_corroborated: paid_tier_confirmed,
+                };
+                let tmp_out = env::temp_dir().join("cerno-canary-live.records.jsonl");
+                match record_dataset_live(
+                    &cases,
+                    &tmp_out,
+                    LiveDatasetConfig {
+                        provider: kind,
+                        model: model_pin,
+                        concurrency: 4,
+                        max_requests: 128,
+                        max_micro_usd: 500_000,
+                        trust,
+                        api_key,
+                    },
+                ) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        emit_diag(DiagCode::ConfigInvalid);
+                        return ExitStatus::UsageOrConfig;
+                    }
+                }
+            } else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+
+            let mut band_by_rule: BTreeMap<String, GateBand> = BTreeMap::new();
+            if let Some(man_path) = manifest {
+                let Ok(man_text) = fs::read_to_string(&man_path) else {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                let Ok(man): Result<CalibrationManifest, _> = serde_json::from_str(&man_text)
+                else {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                for entry in &man.rules {
+                    let (Ok(lo), Ok(hi), Ok(w)) = (
+                        entry.pass_below_ppm.map(Score::try_from_ppm).transpose(),
+                        entry.flag_at_ppm.map(Score::try_from_ppm).transpose(),
+                        PpmDelta::try_new(entry.wobble_ppm),
+                    ) else {
+                        continue;
+                    };
+                    if let Ok(band) = GateBand::new(lo, hi, w, entry.score_range) {
+                        band_by_rule.insert(entry.rule_id.as_str().to_string(), band);
+                    }
+                }
+            }
+
+            let Ok(report) = evaluate_canary_drift(
+                &base_recs,
+                &cand_recs,
+                &band_by_rule,
+                max_delta_ppm,
+                max_flips,
+            ) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) if write_stdout_line(&json).is_ok() => {
+                    if report.drift_detected {
+                        ExitStatus::Findings
+                    } else {
+                        ExitStatus::Ok
+                    }
+                }
+                _ => {
+                    emit_diag(DiagCode::InternalDefect);
+                    ExitStatus::Internal
                 }
             }
         }

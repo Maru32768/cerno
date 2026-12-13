@@ -254,6 +254,12 @@ impl ScoreRange {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum DigestError {
+    #[error("digest hex string must be exactly 64 ASCII hex characters")]
+    InvalidHex,
+}
+
 /// 256-bit BLAKE3 digest computed with explicit length-prefixed framing to prevent field-boundary collisions.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Digest256([u8; 32]);
@@ -290,6 +296,29 @@ impl Digest256 {
             out.push(HEX[usize::from(b & 0x0f)] as char);
         }
         out
+    }
+
+    pub fn from_hex(raw: &str) -> Result<Self, DigestError> {
+        let s = raw.trim();
+        let bytes = s.as_bytes();
+        if bytes.len() != 64 {
+            return Err(DigestError::InvalidHex);
+        }
+        let hex_nibble = |b: u8| -> Result<u8, DigestError> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(DigestError::InvalidHex),
+            }
+        };
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            let hi = hex_nibble(bytes[i * 2])?;
+            let lo = hex_nibble(bytes[i * 2 + 1])?;
+            out[i] = (hi << 4) | lo;
+        }
+        Ok(Self(out))
     }
 }
 
@@ -530,6 +559,16 @@ mod tests {
     fn score_range_deserialize_rejects_inverted_bounds() {
         let bad = r#"{"floor":900000,"ceil":100000}"#;
         assert!(serde_json::from_str::<ScoreRange>(bad).is_err());
+    }
+
+    #[test]
+    fn digest_hex_roundtrip_and_invalid_rejected() {
+        let d = Digest256::from_parts("test.hex", &[b"payload"]);
+        let hex = d.to_hex();
+        assert_eq!(Digest256::from_hex(&hex).unwrap(), d);
+        assert_eq!(Digest256::from_hex(&hex.to_ascii_uppercase()).unwrap(), d);
+        assert!(Digest256::from_hex("abcd").is_err());
+        assert!(Digest256::from_hex(&"z".repeat(64)).is_err());
     }
 
     #[test]
