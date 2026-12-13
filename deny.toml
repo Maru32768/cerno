@@ -35,6 +35,8 @@ deny = [
     { crate = "reqwest", reason = "MVP uses synchronous ureq" },
     { crate = "anyhow", reason = "use typed thiserror enums to preserve exit code mapping" },
     { crate = "git2", reason = "use pure-Rust gix instead of libgit2 C build" },
+    { crate = "gix", wrappers = ["cerno"], reason = "Git IO is isolated to the cerno shell crate" },
+    { crate = "tree-sitter", wrappers = ["cerno-extract"], reason = "CST parsing is isolated to cerno-extract" },
 ]
 
 [sources]

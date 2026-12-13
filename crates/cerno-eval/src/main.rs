@@ -55,12 +55,15 @@ enum EvalCommand {
         warmup: usize,
         #[arg(long, default_value_t = 100)]
         runs: usize,
+        #[arg(last = true)]
+        args: Vec<String>,
     },
 }
 
 #[derive(Serialize)]
 struct BenchReport {
     bin: String,
+    args: Vec<String>,
     warmup: usize,
     runs: usize,
     min_ms: f64,
@@ -69,13 +72,23 @@ struct BenchReport {
     max_ms: f64,
 }
 
-fn run_bench(bin: &PathBuf, warmup: usize, runs: usize) -> Result<BenchReport, DiagCode> {
+fn run_bench(
+    bin: &PathBuf,
+    args: &[String],
+    warmup: usize,
+    runs: usize,
+) -> Result<BenchReport, DiagCode> {
     if runs == 0 {
         return Err(DiagCode::ConfigInvalid);
     }
+    let effective_args: Vec<String> = if args.is_empty() {
+        vec!["--version".to_string()]
+    } else {
+        args.to_vec()
+    };
     for _ in 0..warmup {
         let status = Command::new(bin)
-            .arg("--version")
+            .args(&effective_args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -89,7 +102,7 @@ fn run_bench(bin: &PathBuf, warmup: usize, runs: usize) -> Result<BenchReport, D
     for _ in 0..runs {
         let start = Instant::now();
         let status = Command::new(bin)
-            .arg("--version")
+            .args(&effective_args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -109,6 +122,7 @@ fn run_bench(bin: &PathBuf, warmup: usize, runs: usize) -> Result<BenchReport, D
 
     Ok(BenchReport {
         bin: bin.display().to_string(),
+        args: effective_args,
         warmup,
         runs,
         min_ms: samples_ms[0],
@@ -179,7 +193,12 @@ fn run() -> ExitStatus {
                 }
             }
         }
-        EvalCommand::Bench { bin, warmup, runs } => match run_bench(&bin, warmup, runs) {
+        EvalCommand::Bench {
+            bin,
+            warmup,
+            runs,
+            args,
+        } => match run_bench(&bin, &args, warmup, runs) {
             Ok(rep) => match serde_json::to_string_pretty(&rep) {
                 Ok(json) if write_stdout_line(&json).is_ok() => ExitStatus::Ok,
                 _ => {

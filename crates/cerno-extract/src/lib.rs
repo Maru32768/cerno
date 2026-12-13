@@ -1,7 +1,48 @@
+mod parser;
+mod prefilter;
+
 use std::collections::BTreeMap;
 
 use cerno_kernel::primitives::{Digest256, RepoRelPath, normalize_newlines_lf};
+use cerno_kernel::tally::CommentTally;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Hard AST traversal depth cap to prevent stack overflow on hostile/deeply nested input.
+pub const MAX_AST_DEPTH: usize = 256;
+
+/// Supported MVP extraction languages (Rust and TypeScript/TSX).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Language {
+    Rust,
+    TypeScript,
+    Tsx,
+}
+
+pub fn detect_language(path: &RepoRelPath) -> Option<Language> {
+    let lower = path.as_str().to_ascii_lowercase();
+    if lower.ends_with(".rs") {
+        Some(Language::Rust)
+    } else if lower.ends_with(".tsx") {
+        Some(Language::Tsx)
+    } else if lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts") {
+        Some(Language::TypeScript)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ExtractError {
+    #[error("input bytes are not valid UTF-8")]
+    InvalidUtf8,
+    #[error("AST nesting depth exceeded maximum {max_depth}")]
+    TooDeep { max_depth: usize },
+    #[error("grammar for {0:?} is not compiled into this binary")]
+    GrammarUnavailable(Language),
+    #[error("tree-sitter failed to produce a syntax tree")]
+    ParseFailed,
+}
 
 /// Closed enum of extraction subject kinds (expanded at compile time in future slices).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -9,7 +50,7 @@ pub enum SubjectKind {
     Comment { is_doc: bool },
 }
 
-/// Byte and line span within a normalized source file (used for reporting, never for cache identity).
+/// Byte and 1-based line span within a LF-normalized source file.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TextSpan {
     pub start_byte: usize,
@@ -18,7 +59,7 @@ pub struct TextSpan {
     pub end_line: u32,
 }
 
-/// Extracted comment paired with its associated code anchor and declared context digest.
+/// Extracted comment paired with its associated code anchor and declared L1 context digest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommentSubject {
     pub kind: SubjectKind,
@@ -46,13 +87,31 @@ impl CommentSubject {
         )
     }
 
-    /// Matching key for unambiguous before/after pairing within the same file.
     fn match_key(&self) -> (&str, Option<&str>, bool) {
         let is_doc = match self.kind {
             SubjectKind::Comment { is_doc } => is_doc,
         };
         (self.path.as_str(), self.owner_symbol.as_deref(), is_doc)
     }
+}
+
+/// Full extraction result for a single file, including closed-world `CommentTally`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileExtraction {
+    pub language: Language,
+    pub has_syntax_errors: bool,
+    pub tally: CommentTally,
+    pub subjects: Vec<CommentSubject>,
+    pub unparseable_spans: Vec<TextSpan>,
+}
+
+/// Pure function extracting all comment subjects and accounting counts from source bytes.
+pub fn extract_file(
+    path: &RepoRelPath,
+    bytes: &[u8],
+    lang: Language,
+) -> Result<FileExtraction, ExtractError> {
+    parser::parse_and_extract(path, bytes, lang)
 }
 
 /// Result of before/after AST subject comparison.
@@ -111,62 +170,193 @@ pub fn select_changed_subjects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cerno_kernel::tally::ExcludeReason;
 
-    fn mk_subject(sym: &str, comment: &str, anchor: &str, line: u32) -> CommentSubject {
-        let ctx = Digest256::from_parts("ctx", &[anchor.as_bytes()]);
-        CommentSubject {
-            kind: SubjectKind::Comment { is_doc: true },
-            path: RepoRelPath::try_new("src/lib.rs").unwrap(),
-            owner_symbol: Some(sym.into()),
-            comment_span: TextSpan {
-                start_byte: 0,
-                end_byte: comment.len(),
-                start_line: line,
-                end_line: line,
-            },
-            anchor_span: Some(TextSpan {
-                start_byte: comment.len(),
-                end_byte: comment.len() + anchor.len(),
-                start_line: line + 1,
-                end_line: line + 3,
-            }),
-            normalized_comment: comment.into(),
-            normalized_anchor: anchor.into(),
-            context_digest: ctx,
-        }
+    #[test]
+    fn rust_attribute_transparent_doc_and_string_non_comments() {
+        let src = r##"// SPDX-License-Identifier: MIT
+// ================
+/// Retries 3 times on failure.
+/// Second line of doc.
+#[inline]
+#[must_use]
+pub fn run_job() -> i32 {
+    let s = "not a // comment or /* block */";
+    let r = r#"also // not a comment"#;
+    let _ = (s, r);
+    42
+}
+
+#[doc = "Literal doc attribute."]
+pub struct Config;
+"##;
+        let path = RepoRelPath::try_new("src/job.rs").unwrap();
+        let ext = extract_file(&path, src.as_bytes(), Language::Rust).unwrap();
+        assert_eq!(ext.tally.verify_identity(), Ok(()));
+        assert!(!ext.has_syntax_errors);
+        assert_eq!(
+            ext.tally.excluded.get(&ExcludeReason::LicenseHeader),
+            Some(&1)
+        );
+        assert_eq!(
+            ext.tally.excluded.get(&ExcludeReason::EmptyOrDivider),
+            Some(&1)
+        );
+        assert_eq!(ext.subjects.len(), 2);
+
+        // Closes jev-lint L3: doc comment across #[inline] #[must_use] binds to `run_job`.
+        assert_eq!(ext.subjects[0].owner_symbol.as_deref(), Some("run_job"));
+        assert!(
+            ext.subjects[0]
+                .normalized_comment
+                .contains("Second line of doc.")
+        );
+        assert!(ext.subjects[0].normalized_anchor.contains("pub fn run_job"));
+
+        // Literal #[doc = "..."] binds to `Config`.
+        assert_eq!(ext.subjects[1].owner_symbol.as_deref(), Some("Config"));
     }
 
     #[test]
-    fn line_shift_only_is_excluded_while_comment_edit_and_pure_code_deletion_are_selected() {
-        let before = vec![
-            mk_subject("fn_a", "/// retries 3 times", "fn fn_a() { retry(3); }", 10),
-            mk_subject(
-                "fn_b",
-                "/// returns sum",
-                "fn fn_b(x: i32) -> i32 { x }",
-                20,
-            ),
-            mk_subject("fn_c", "/// old doc", "fn fn_c() {}", 30),
-        ];
-        let after = vec![
-            // Pure deletion inside fn_a (retry removed) -> selected (closes jev-lint L2)
-            mk_subject("fn_a", "/// retries 3 times", "fn fn_a() {}", 10),
-            // Shifted down 50 lines with identical content -> excluded
-            mk_subject(
-                "fn_b",
-                "/// returns sum",
-                "fn fn_b(x: i32) -> i32 { x }",
-                70,
-            ),
-            // Comment-only edit -> selected (closes jev-lint L1)
-            mk_subject("fn_c", "/// new doc", "fn fn_c() {}", 80),
-        ];
+    fn rust_before_after_closes_l1_l2_and_ignores_line_shifts() {
+        let before_src = r#"/// Retries 3 times.
+#[inline]
+pub fn fn_a() {
+    retry(3);
+}
 
-        let diff = select_changed_subjects(&before, &after);
+/// Returns input unchanged.
+pub fn fn_b(x: i32) -> i32 {
+    x
+}
+
+/// Old description.
+pub fn fn_c() {}
+"#;
+        let after_src = r#"/// Retries 3 times.
+#[inline]
+pub fn fn_a() {
+}
+
+
+
+
+
+/// Returns input unchanged.
+pub fn fn_b(x: i32) -> i32 {
+    x
+}
+
+/// Updated description.
+pub fn fn_c() {}
+"#;
+        let path = RepoRelPath::try_new("src/lib.rs").unwrap();
+        let before = extract_file(&path, before_src.as_bytes(), Language::Rust).unwrap();
+        let after = extract_file(&path, after_src.as_bytes(), Language::Rust).unwrap();
+
+        let diff = select_changed_subjects(&before.subjects, &after.subjects);
         assert_eq!(diff.unchanged.len(), 1);
         assert_eq!(diff.unchanged[0].owner_symbol.as_deref(), Some("fn_b"));
         assert_eq!(diff.selected.len(), 2);
         assert_eq!(diff.selected[0].owner_symbol.as_deref(), Some("fn_a"));
         assert_eq!(diff.selected[1].owner_symbol.as_deref(), Some("fn_c"));
+    }
+
+    #[test]
+    fn typescript_export_jsdoc_jsx_and_directives() {
+        let src = r#"// eslint-disable-next-line no-console
+console.log("http://example.com // not comment");
+const re = /\/\/not-a-comment/;
+
+/**
+ * Formats user display name.
+ */
+export function formatName(name: string): string {
+    return <div>{/* renders name */}{name}</div>;
+}
+"#;
+        let path = RepoRelPath::try_new("src/view.tsx").unwrap();
+        let ext = extract_file(&path, src.as_bytes(), Language::Tsx).unwrap();
+        assert_eq!(ext.tally.verify_identity(), Ok(()));
+        assert_eq!(ext.tally.excluded.get(&ExcludeReason::Directive), Some(&1));
+        assert_eq!(ext.subjects[0].owner_symbol.as_deref(), Some("formatName"));
+        assert_eq!(ext.subjects[0].kind, SubjectKind::Comment { is_doc: true });
+    }
+
+    #[test]
+    fn directive_line_does_not_swallow_adjacent_semantic_comment() {
+        let src = r#"// eslint-disable-next-line no-console
+// Retries 3 times before throwing.
+export function fetchData() {
+    return 1;
+}
+"#;
+        let path = RepoRelPath::try_new("src/fetch.ts").unwrap();
+        let ext = extract_file(&path, src.as_bytes(), Language::TypeScript).unwrap();
+        assert_eq!(ext.tally.verify_identity(), Ok(()));
+        assert_eq!(ext.tally.excluded.get(&ExcludeReason::Directive), Some(&1));
+        assert_eq!(ext.subjects.len(), 1);
+        assert_eq!(ext.subjects[0].owner_symbol.as_deref(), Some("fetchData"));
+        assert!(
+            ext.subjects[0]
+                .normalized_comment
+                .contains("Retries 3 times")
+        );
+    }
+
+    #[test]
+    fn syntax_error_marks_affected_comment_unparseable_and_preserves_healthy_siblings() {
+        let src = r#"/// Broken function doc
+fn broken(x: ) {}
+
+/// Healthy function doc
+pub fn healthy() -> i32 { 1 }
+"#;
+        let path = RepoRelPath::try_new("src/broken.rs").unwrap();
+        let ext = extract_file(&path, src.as_bytes(), Language::Rust).unwrap();
+        assert!(ext.has_syntax_errors);
+        assert_eq!(ext.tally.verify_identity(), Ok(()));
+        assert_eq!(ext.unparseable_spans.len(), 1);
+        assert!(
+            ext.subjects
+                .iter()
+                .any(|s| s.owner_symbol.as_deref() == Some("healthy"))
+        );
+    }
+
+    #[test]
+    fn unclosed_brace_syntax_error_keeps_accounting_identity() {
+        let src = r#"/// Broken function doc
+fn broken( {
+
+/// Tail function doc
+pub fn tail() -> i32 { 1 }
+"#;
+        let path = RepoRelPath::try_new("src/unclosed.rs").unwrap();
+        let ext = extract_file(&path, src.as_bytes(), Language::Rust).unwrap();
+        assert!(ext.has_syntax_errors);
+        assert_eq!(ext.tally.verify_identity(), Ok(()));
+        assert!(!ext.unparseable_spans.is_empty());
+    }
+
+    #[test]
+    fn deeply_nested_input_returns_too_deep_without_stack_overflow() {
+        let mut src = String::from("fn f() { ");
+        for _ in 0..300 {
+            src.push('(');
+        }
+        src.push('1');
+        for _ in 0..300 {
+            src.push(')');
+        }
+        src.push_str(" }");
+        let path = RepoRelPath::try_new("src/deep.rs").unwrap();
+        let err = extract_file(&path, src.as_bytes(), Language::Rust).unwrap_err();
+        assert_eq!(
+            err,
+            ExtractError::TooDeep {
+                max_depth: MAX_AST_DEPTH
+            }
+        );
     }
 }

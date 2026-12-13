@@ -7,9 +7,18 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = ["lang-rust", "lang-typescript"]
+lang-rust = ["dep:tree-sitter-rust"]
+lang-typescript = ["dep:tree-sitter-typescript"]
+
 [dependencies]
 cerno-kernel = { workspace = true }
 serde = { workspace = true }
+thiserror = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }
 
 [lints]
 workspace = true

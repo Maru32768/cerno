@@ -7,6 +7,7 @@ pub mod authority;
 pub mod diag;
 pub mod exit;
 pub mod gate;
+pub mod hygiene;
 pub mod primitives;
 pub mod record;
 pub mod review;
