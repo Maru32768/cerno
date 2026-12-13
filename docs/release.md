@@ -34,5 +34,5 @@ dumpbin /dependents target\release\cerno.exe
    git tag -a v0.1.0 -m "Release v0.1.0"
    git push origin v0.1.0
    ```
-4. `.github/workflows/release.yml`が3 OSビルド→`dumpbin`検証→GitHub Release公開→3 OSクリーンランナーでの`mise use -g github:Maru32768/cerno@v0.1.0`スモーク(`cerno --version`･`cerno info`･オフライン`cerno check --staged`)まで自動で実行する。
+4. `.github/workflows/release.yml`が3 OSビルド→`dumpbin`検証→GitHub Release公開→3 OSクリーンランナーでの`mise use -g github:Maru32768/cerno@0.1.0`スモーク(`cerno --version`･`cerno info`･オフライン`cerno check --staged`)まで自動で実行する。
 5. 全ジョブ緑を確認して完了する。

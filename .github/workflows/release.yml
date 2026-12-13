@@ -223,9 +223,11 @@ jobs:
           TAG: ${{ needs.validate-tag.outputs.tag }}
         run: |
           set -euo pipefail
-          mise use -g "github:Maru32768/cerno@${TAG}"
-          mise exec "github:Maru32768/cerno@${TAG}" -- cerno --version
-          mise exec "github:Maru32768/cerno@${TAG}" -- cerno info
+          # Strip leading `v` so mise treats this as an exact version pin (required by mise's minimum_release_age check on fresh releases).
+          VERSION="${TAG#v}"
+          mise use -g "github:Maru32768/cerno@${VERSION}"
+          mise exec "github:Maru32768/cerno@${VERSION}" -- cerno --version
+          mise exec "github:Maru32768/cerno@${VERSION}" -- cerno info
 
           TMPDIR="$(mktemp -d)"
           cd "$TMPDIR"
@@ -238,13 +240,13 @@ jobs:
           git commit -qm "init"
 
           # Zero staged changes -> exit 0
-          mise exec "github:Maru32768/cerno@${TAG}" -- cerno check --staged --format json
+          mise exec "github:Maru32768/cerno@${VERSION}" -- cerno check --staged --format json
 
           # Staged comment offline -> exit 3 with static DiagCode
           printf '/// Returns true.\npub fn a() -> bool { true }\n' > src/lib.rs
           git add src/lib.rs
           set +e
-          mise exec "github:Maru32768/cerno@${TAG}" -- cerno check --staged --format json >out.json 2>err.txt
+          mise exec "github:Maru32768/cerno@${VERSION}" -- cerno check --staged --format json >out.json 2>err.txt
           RC=$?
           set -e
           test "$RC" -eq 3
@@ -266,7 +268,8 @@ jobs:
             }
           }
 
-          $spec = "github:Maru32768/cerno@$env:TAG"
+          $version = $env:TAG.TrimStart('v')
+          $spec = "github:Maru32768/cerno@$version"
           Invoke-Checked "mise use" { mise use -g $spec }
           Invoke-Checked "cerno --version" { mise exec $spec -- cerno --version }
           Invoke-Checked "cerno info" { mise exec $spec -- cerno info }
