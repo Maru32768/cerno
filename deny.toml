@@ -1,0 +1,44 @@
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # Keep MVP free of persistent runtime DB, async runtime bloat, and type-erased errors.
+    { crate = "rusqlite", reason = "O4: no persistent System 1 cache in MVP" },
+    { crate = "redb", reason = "O4: no persistent System 1 cache in MVP" },
+    { crate = "tokio", reason = "MVP uses synchronous threads + ureq" },
+    { crate = "reqwest", reason = "MVP uses synchronous ureq" },
+    { crate = "anyhow", reason = "use typed thiserror enums to preserve exit code mapping" },
+    { crate = "git2", reason = "use pure-Rust gix instead of libgit2 C build" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

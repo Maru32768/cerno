@@ -1,0 +1,207 @@
+use std::panic;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::Instant;
+
+use cerno::output::{emit_diag, write_stdout_line};
+use cerno_eval::{EvalLabel, evaluate_replay, load_jsonl};
+use cerno_kernel::diag::DiagCode;
+use cerno_kernel::exit::ExitStatus;
+use cerno_kernel::gate::GateBand;
+use cerno_kernel::primitives::{PpmDelta, Score, ScoreRange};
+use cerno_kernel::record::EvalRecord;
+use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "cerno-eval",
+    version,
+    about = "Offline evaluation and benchmark harness for cerno"
+)]
+struct EvalCli {
+    #[command(subcommand)]
+    command: EvalCommand,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum RangePreset {
+    Gemini,
+    Systemone,
+}
+
+#[derive(Debug, Subcommand)]
+enum EvalCommand {
+    /// Re-evaluate recorded observations against labels and thresholds with zero API calls.
+    Metrics {
+        #[arg(long)]
+        records: PathBuf,
+        #[arg(long)]
+        labels: PathBuf,
+        #[arg(long)]
+        pass_below: u32,
+        #[arg(long)]
+        flag_at: u32,
+        #[arg(long, default_value_t = 0)]
+        wobble: u32,
+        #[arg(long, value_enum, default_value_t = RangePreset::Gemini)]
+        range: RangePreset,
+    },
+    /// Measure direct-launch wall-clock startup latency of a cerno binary.
+    Bench {
+        #[arg(long)]
+        bin: PathBuf,
+        #[arg(long, default_value_t = 5)]
+        warmup: usize,
+        #[arg(long, default_value_t = 100)]
+        runs: usize,
+    },
+}
+
+#[derive(Serialize)]
+struct BenchReport {
+    bin: String,
+    warmup: usize,
+    runs: usize,
+    min_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    max_ms: f64,
+}
+
+fn run_bench(bin: &PathBuf, warmup: usize, runs: usize) -> Result<BenchReport, DiagCode> {
+    if runs == 0 {
+        return Err(DiagCode::ConfigInvalid);
+    }
+    for _ in 0..warmup {
+        let status = Command::new(bin)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| DiagCode::ConfigInvalid)?;
+        if !status.success() {
+            return Err(DiagCode::ConfigInvalid);
+        }
+    }
+
+    let mut samples_ms = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let start = Instant::now();
+        let status = Command::new(bin)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| DiagCode::ConfigInvalid)?;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        if !status.success() {
+            return Err(DiagCode::ConfigInvalid);
+        }
+        samples_ms.push(elapsed);
+    }
+
+    samples_ms.sort_by(f64::total_cmp);
+    let idx = |pct: f64| -> usize {
+        let raw = ((samples_ms.len().saturating_sub(1)) as f64 * pct).round() as usize;
+        raw.min(samples_ms.len().saturating_sub(1))
+    };
+
+    Ok(BenchReport {
+        bin: bin.display().to_string(),
+        warmup,
+        runs,
+        min_ms: samples_ms[0],
+        p50_ms: samples_ms[idx(0.50)],
+        p95_ms: samples_ms[idx(0.95)],
+        max_ms: samples_ms[samples_ms.len() - 1],
+    })
+}
+
+fn run() -> ExitStatus {
+    let cli = match EvalCli::try_parse() {
+        Ok(c) => c,
+        Err(err) => {
+            if err.use_stderr() {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            }
+            if write_stdout_line(&err.to_string()).is_err() {
+                emit_diag(DiagCode::InternalDefect);
+                return ExitStatus::Internal;
+            }
+            return ExitStatus::Ok;
+        }
+    };
+
+    match cli.command {
+        EvalCommand::Metrics {
+            records,
+            labels,
+            pass_below,
+            flag_at,
+            wobble,
+            range,
+        } => {
+            let range = match range {
+                RangePreset::Gemini => ScoreRange::GEMINI_DECISION_1,
+                RangePreset::Systemone => ScoreRange::SYSTEM_ONE,
+            };
+            let (Ok(lo), Ok(hi), Ok(w)) = (
+                Score::try_from_ppm(pass_below),
+                Score::try_from_ppm(flag_at),
+                PpmDelta::try_new(wobble),
+            ) else {
+                emit_diag(DiagCode::CalibrationBandInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(band) = GateBand::new(Some(lo), Some(hi), w, range) else {
+                emit_diag(DiagCode::CalibrationBandInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(recs): Result<Vec<EvalRecord>, _> = load_jsonl(&records) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(lbls): Result<Vec<EvalLabel>, _> = load_jsonl(&labels) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(metrics) = evaluate_replay(&recs, &lbls, &band) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            match serde_json::to_string_pretty(&metrics) {
+                Ok(json) if write_stdout_line(&json).is_ok() => ExitStatus::Ok,
+                _ => {
+                    emit_diag(DiagCode::InternalDefect);
+                    ExitStatus::Internal
+                }
+            }
+        }
+        EvalCommand::Bench { bin, warmup, runs } => match run_bench(&bin, warmup, runs) {
+            Ok(rep) => match serde_json::to_string_pretty(&rep) {
+                Ok(json) if write_stdout_line(&json).is_ok() => ExitStatus::Ok,
+                _ => {
+                    emit_diag(DiagCode::InternalDefect);
+                    ExitStatus::Internal
+                }
+            },
+            Err(code) => {
+                emit_diag(code);
+                ExitStatus::UsageOrConfig
+            }
+        },
+    }
+}
+
+fn main() -> ExitCode {
+    panic::set_hook(Box::new(|_| {
+        emit_diag(DiagCode::InternalPanic);
+    }));
+    let status = match panic::catch_unwind(run) {
+        Ok(s) => s,
+        Err(_) => ExitStatus::Internal,
+    };
+    ExitCode::from(status.code())
+}

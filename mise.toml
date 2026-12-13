@@ -1,0 +1,34 @@
+[settings]
+lockfile = true
+
+[tools]
+rust = { version = "1.99.1", components = "rustfmt,clippy", targets = "x86_64-unknown-none" }
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"
+"aqua:EmbarkStudios/cargo-deny" = "0.22.3"
+
+[tasks.lint]
+description = "Run formatting, Clippy, no_std kernel verification, and cargo-deny checks"
+run = [
+    "cargo fmt --all -- --check",
+    "cargo clippy --workspace --all-targets -- -D warnings",
+    "cargo build -p cerno-kernel --target x86_64-unknown-none",
+    "cargo deny check bans licenses sources",
+]
+
+[tasks.test]
+description = "Run deterministic Software Tests (nextest + doctests)"
+run = [
+    "cargo nextest run --workspace",
+    "cargo test --workspace --doc",
+]
+
+[tasks.eval-smoke]
+description = "Run offline evaluation harness on bundled smoke fixture"
+run = "cargo run -p cerno-eval -- metrics --records eval/fixtures/smoke/records.jsonl --labels eval/fixtures/smoke/labels.jsonl --pass-below 200000 --flag-at 850000 --wobble 25000 --range gemini"
+
+[tasks.bench]
+description = "Measure release binary direct-launch wall-clock startup latency (5 warmup + 100 runs)"
+run = [
+    "cargo build --release -p cerno",
+    "cargo run --release -p cerno-eval -- bench --bin target/release/cerno --warmup 5 --runs 100",
+]

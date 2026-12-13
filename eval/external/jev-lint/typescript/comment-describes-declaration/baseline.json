@@ -1,0 +1,649 @@
+{
+  "schema": "jev-lint-eval-1",
+  "recorded": "2026-09-21T16:17:33.045Z",
+  "model": "jev-1.13.0",
+  "suite": "typescript/comment-describes-declaration",
+  "rules": [
+    {
+      "id": "comment-describes-declaration",
+      "draft": "8e0e32a4415a",
+      "at": 0.63
+    }
+  ],
+  "cutoffs": {},
+  "passes": [
+    [
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 3,
+        "endLine": 7,
+        "kind": "noul",
+        "value": 0.09,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 13,
+        "endLine": 15,
+        "kind": "noul",
+        "value": 0.05,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 18,
+        "endLine": 20,
+        "kind": "noul",
+        "value": 0.97,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 23,
+        "endLine": 26,
+        "kind": "noul",
+        "value": 0.15,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 29,
+        "endLine": 33,
+        "kind": "noul",
+        "value": 0.95,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 36,
+        "endLine": 45,
+        "kind": "noul",
+        "value": 0.89,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 48,
+        "endLine": 50,
+        "kind": "noul",
+        "value": 0.07,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 53,
+        "endLine": 57,
+        "kind": "noul",
+        "value": 0.9,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 60,
+        "endLine": 64,
+        "kind": "noul",
+        "value": 0.54,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 67,
+        "endLine": 69,
+        "kind": "noul",
+        "value": 0.93,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 73,
+        "endLine": 75,
+        "kind": "noul",
+        "value": 0.2,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 78,
+        "endLine": 83,
+        "kind": "noul",
+        "value": 0.92,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 86,
+        "endLine": 88,
+        "kind": "noul",
+        "value": 0.76,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 91,
+        "endLine": 98,
+        "kind": "noul",
+        "value": 0.06,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 101,
+        "endLine": 103,
+        "kind": "noul",
+        "value": 0.95,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 106,
+        "endLine": 109,
+        "kind": "noul",
+        "value": 0.88,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 112,
+        "endLine": 114,
+        "kind": "noul",
+        "value": 0.05,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 118,
+        "endLine": 120,
+        "kind": "noul",
+        "value": 0.23,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 123,
+        "endLine": 125,
+        "kind": "noul",
+        "value": 0.16,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 128,
+        "endLine": 133,
+        "kind": "noul",
+        "value": 0.95,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 136,
+        "endLine": 141,
+        "kind": "noul",
+        "value": 0.06,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 165,
+        "endLine": 167,
+        "kind": "noul",
+        "value": 0.05,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 171,
+        "endLine": 177,
+        "kind": "noul",
+        "value": 0.08,
+        "confidence": null
+      }
+    ],
+    [
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 3,
+        "endLine": 7,
+        "kind": "noul",
+        "value": 0.09,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 13,
+        "endLine": 15,
+        "kind": "noul",
+        "value": 0.05,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 18,
+        "endLine": 20,
+        "kind": "noul",
+        "value": 0.97,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 23,
+        "endLine": 26,
+        "kind": "noul",
+        "value": 0.15,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 29,
+        "endLine": 33,
+        "kind": "noul",
+        "value": 0.95,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 36,
+        "endLine": 45,
+        "kind": "noul",
+        "value": 0.89,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 48,
+        "endLine": 50,
+        "kind": "noul",
+        "value": 0.08,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 53,
+        "endLine": 57,
+        "kind": "noul",
+        "value": 0.9,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 60,
+        "endLine": 64,
+        "kind": "noul",
+        "value": 0.52,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 67,
+        "endLine": 69,
+        "kind": "noul",
+        "value": 0.93,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 73,
+        "endLine": 75,
+        "kind": "noul",
+        "value": 0.14,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 78,
+        "endLine": 83,
+        "kind": "noul",
+        "value": 0.93,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 86,
+        "endLine": 88,
+        "kind": "noul",
+        "value": 0.81,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 91,
+        "endLine": 98,
+        "kind": "noul",
+        "value": 0.06,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 101,
+        "endLine": 103,
+        "kind": "noul",
+        "value": 0.95,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 106,
+        "endLine": 109,
+        "kind": "noul",
+        "value": 0.89,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 112,
+        "endLine": 114,
+        "kind": "noul",
+        "value": 0.04,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 118,
+        "endLine": 120,
+        "kind": "noul",
+        "value": 0.25,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 123,
+        "endLine": 125,
+        "kind": "noul",
+        "value": 0.16,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 128,
+        "endLine": 133,
+        "kind": "noul",
+        "value": 0.95,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 136,
+        "endLine": 141,
+        "kind": "noul",
+        "value": 0.06,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 165,
+        "endLine": 167,
+        "kind": "noul",
+        "value": 0.05,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 171,
+        "endLine": 177,
+        "kind": "noul",
+        "value": 0.07,
+        "confidence": null
+      }
+    ],
+    [
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 3,
+        "endLine": 7,
+        "kind": "noul",
+        "value": 0.09,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 13,
+        "endLine": 15,
+        "kind": "noul",
+        "value": 0.05,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 18,
+        "endLine": 20,
+        "kind": "noul",
+        "value": 0.97,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 23,
+        "endLine": 26,
+        "kind": "noul",
+        "value": 0.13,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 29,
+        "endLine": 33,
+        "kind": "noul",
+        "value": 0.95,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 36,
+        "endLine": 45,
+        "kind": "noul",
+        "value": 0.89,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 48,
+        "endLine": 50,
+        "kind": "noul",
+        "value": 0.08,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 53,
+        "endLine": 57,
+        "kind": "noul",
+        "value": 0.91,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 60,
+        "endLine": 64,
+        "kind": "noul",
+        "value": 0.6,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 67,
+        "endLine": 69,
+        "kind": "noul",
+        "value": 0.93,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 73,
+        "endLine": 75,
+        "kind": "noul",
+        "value": 0.18,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 78,
+        "endLine": 83,
+        "kind": "noul",
+        "value": 0.93,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 86,
+        "endLine": 88,
+        "kind": "noul",
+        "value": 0.76,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 91,
+        "endLine": 98,
+        "kind": "noul",
+        "value": 0.05,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 101,
+        "endLine": 103,
+        "kind": "noul",
+        "value": 0.95,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 106,
+        "endLine": 109,
+        "kind": "noul",
+        "value": 0.89,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 112,
+        "endLine": 114,
+        "kind": "noul",
+        "value": 0.05,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 118,
+        "endLine": 120,
+        "kind": "noul",
+        "value": 0.26,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 123,
+        "endLine": 125,
+        "kind": "noul",
+        "value": 0.15,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 128,
+        "endLine": 133,
+        "kind": "noul",
+        "value": 0.95,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 136,
+        "endLine": 141,
+        "kind": "noul",
+        "value": 0.06,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 165,
+        "endLine": 167,
+        "kind": "noul",
+        "value": 0.05,
+        "confidence": null
+      },
+      {
+        "rule": "comment-describes-declaration",
+        "file": "rules/typescript/comment-describes-declaration/fixtures/session_store.ts",
+        "line": 171,
+        "endLine": 177,
+        "kind": "noul",
+        "value": 0.08,
+        "confidence": null
+      }
+    ]
+  ],
+  "spent": {
+    "calls": 3,
+    "inputTokens": 42798,
+    "usd": 0.0017975160000000003,
+    "ms": 1149
+  }
+}

@@ -1,0 +1,6 @@
+{"case_id":"smoke/d1","label":"defect"}
+{"case_id":"smoke/d2","label":"defect"}
+{"case_id":"smoke/d3","label":"defect"}
+{"case_id":"smoke/c1","label":"clean"}
+{"case_id":"smoke/c2","label":"clean"}
+{"case_id":"smoke/c3","label":"clean"}
