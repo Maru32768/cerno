@@ -1,0 +1,31 @@
+{
+  "schema": "cerno.test.manifest.v1",
+  "dataset_path": "eval/datasets/v1/test.jsonl",
+  "sha256": "03f491b4d0fc74462011ae69257a67f6da208052d31df5f79e793480f7e0f19b",
+  "pre_registration_adr": "docs/adr/0008-v4-test-protocol-and-hypothesis.md",
+  "total_cases": 1360,
+  "primary": {
+    "defects": 200,
+    "clean": 1000,
+    "clusters": 200
+  },
+  "restates": {
+    "defects": 40,
+    "clean": 100
+  },
+  "adversarial": {
+    "defects": 10,
+    "clean": 10
+  },
+  "open_count": 1,
+  "open_history": [
+    {
+      "opened_at": "2026-12-13T17:18:00Z",
+      "adr": "docs/adr/0008-v4-test-protocol-and-hypothesis.md",
+      "report": "docs/research/07-v4-frozen-test-comparison.md",
+      "jev_recal_cutoff_ppm": 890001,
+      "h1_passed": false,
+      "claim_superiority_allowed": false
+    }
+  ]
+}

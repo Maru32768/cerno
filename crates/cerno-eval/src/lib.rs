@@ -1,5 +1,6 @@
 pub mod spike;
 pub mod v3;
+pub mod v4;
 
 use std::collections::BTreeMap;
 use std::fs::File;

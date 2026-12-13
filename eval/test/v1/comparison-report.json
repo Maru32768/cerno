@@ -1,0 +1,626 @@
+{
+  "schema": "cerno.v4.comparison.v1",
+  "primary_defects": 200,
+  "primary_clean": 1000,
+  "primary_clusters": 200,
+  "jev_recal_cutoff_ppm": 890001,
+  "cerno_primary": {
+    "name": "cerno-primary (gemini-decision-1)",
+    "total": 1200,
+    "defects": 200,
+    "clean": 1000,
+    "tp": 163,
+    "fp": 5,
+    "fn_count": 37,
+    "tn": 995,
+    "escalated_defect": 7,
+    "escalated_clean": 0,
+    "indeterminate": 0,
+    "silent_unmatched_defect": 0,
+    "silent_unmatched_clean": 0,
+    "recall": 0.815,
+    "recall_wilson_95": {
+      "lower": 0.7554293723884824,
+      "upper": 0.8626980719938395
+    },
+    "fpr": 0.005,
+    "fpr_wilson_95": {
+      "lower": 0.0021375355273244596,
+      "upper": 0.011650955373375113
+    },
+    "fpr_one_sided_95_upper": null,
+    "precision": 0.9702380952380952,
+    "precision_wilson_95": {
+      "lower": 0.9322302809239952,
+      "upper": 0.9872218762231527
+    },
+    "escalate_rate": 0.005833333333333334,
+    "indeterminate_rate": 0.0,
+    "auroc": 0.99847,
+    "brier_score": 0.01759558127214916,
+    "per_pattern": {
+      "attr_interleaved_doc": {
+        "total": 120,
+        "defects": 20,
+        "clean": 100,
+        "tp": 14,
+        "fp": 5,
+        "fn_count": 6,
+        "tn": 95,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "block_stmt": {
+        "total": 180,
+        "defects": 30,
+        "clean": 150,
+        "tp": 10,
+        "fp": 0,
+        "fn_count": 20,
+        "tn": 150,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "doc_decl": {
+        "total": 630,
+        "defects": 105,
+        "clean": 525,
+        "tp": 99,
+        "fp": 0,
+        "fn_count": 6,
+        "tn": 525,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "doc_errors": {
+        "total": 180,
+        "defects": 30,
+        "clean": 150,
+        "tp": 30,
+        "fp": 0,
+        "fn_count": 0,
+        "tn": 150,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "tsx_component": {
+        "total": 90,
+        "defects": 15,
+        "clean": 75,
+        "tp": 10,
+        "fp": 0,
+        "fn_count": 5,
+        "tn": 75,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      }
+    }
+  },
+  "cerno_jev": {
+    "name": "cerno-jev (jev-1.14.0)",
+    "total": 1200,
+    "defects": 200,
+    "clean": 1000,
+    "tp": 179,
+    "fp": 0,
+    "fn_count": 21,
+    "tn": 1000,
+    "escalated_defect": 11,
+    "escalated_clean": 6,
+    "indeterminate": 0,
+    "silent_unmatched_defect": 0,
+    "silent_unmatched_clean": 0,
+    "recall": 0.895,
+    "recall_wilson_95": {
+      "lower": 0.8448196800887696,
+      "upper": 0.9302925120731899
+    },
+    "fpr": 0.0,
+    "fpr_wilson_95": {
+      "lower": 0.0,
+      "upper": 0.0038267584855551234
+    },
+    "fpr_one_sided_95_upper": 0.0029912495450953314,
+    "precision": 1.0,
+    "precision_wilson_95": {
+      "lower": 0.978990220021919,
+      "upper": 1.0
+    },
+    "escalate_rate": 0.014166666666666666,
+    "indeterminate_rate": 0.0,
+    "auroc": 0.9977525,
+    "brier_score": 0.02402041666666663,
+    "per_pattern": {
+      "attr_interleaved_doc": {
+        "total": 120,
+        "defects": 20,
+        "clean": 100,
+        "tp": 11,
+        "fp": 0,
+        "fn_count": 9,
+        "tn": 100,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "block_stmt": {
+        "total": 180,
+        "defects": 30,
+        "clean": 150,
+        "tp": 20,
+        "fp": 0,
+        "fn_count": 10,
+        "tn": 150,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "doc_decl": {
+        "total": 630,
+        "defects": 105,
+        "clean": 525,
+        "tp": 105,
+        "fp": 0,
+        "fn_count": 0,
+        "tn": 525,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "doc_errors": {
+        "total": 180,
+        "defects": 30,
+        "clean": 150,
+        "tp": 28,
+        "fp": 0,
+        "fn_count": 2,
+        "tn": 150,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "tsx_component": {
+        "total": 90,
+        "defects": 15,
+        "clean": 75,
+        "tp": 15,
+        "fp": 0,
+        "fn_count": 0,
+        "tn": 75,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      }
+    }
+  },
+  "jev_lint_shipped": {
+    "name": "jev-lint v0.10.0 (shipped)",
+    "total": 1200,
+    "defects": 200,
+    "clean": 1000,
+    "tp": 176,
+    "fp": 55,
+    "fn_count": 24,
+    "tn": 945,
+    "escalated_defect": 0,
+    "escalated_clean": 0,
+    "indeterminate": 0,
+    "silent_unmatched_defect": 20,
+    "silent_unmatched_clean": 100,
+    "recall": 0.88,
+    "recall_wilson_95": {
+      "lower": 0.8276574790170326,
+      "upper": 0.9180200729362449
+    },
+    "fpr": 0.055,
+    "fpr_wilson_95": {
+      "lower": 0.04249742737476844,
+      "upper": 0.07090838767737563
+    },
+    "fpr_one_sided_95_upper": null,
+    "precision": 0.7619047619047619,
+    "precision_wilson_95": {
+      "lower": 0.7029787627790584,
+      "upper": 0.8122624582882395
+    },
+    "escalate_rate": 0.0,
+    "indeterminate_rate": 0.0,
+    "auroc": 0.9020575,
+    "brier_score": 0.05897200000000011,
+    "per_pattern": {
+      "attr_interleaved_doc": {
+        "total": 120,
+        "defects": 20,
+        "clean": 100,
+        "tp": 0,
+        "fp": 0,
+        "fn_count": 20,
+        "tn": 100,
+        "silent_unmatched_defect": 20,
+        "silent_unmatched_clean": 100
+      },
+      "block_stmt": {
+        "total": 180,
+        "defects": 30,
+        "clean": 150,
+        "tp": 26,
+        "fp": 0,
+        "fn_count": 4,
+        "tn": 150,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "doc_decl": {
+        "total": 630,
+        "defects": 105,
+        "clean": 525,
+        "tp": 105,
+        "fp": 49,
+        "fn_count": 0,
+        "tn": 476,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "doc_errors": {
+        "total": 180,
+        "defects": 30,
+        "clean": 150,
+        "tp": 30,
+        "fp": 6,
+        "fn_count": 0,
+        "tn": 144,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "tsx_component": {
+        "total": 90,
+        "defects": 15,
+        "clean": 75,
+        "tp": 15,
+        "fp": 0,
+        "fn_count": 0,
+        "tn": 75,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      }
+    }
+  },
+  "jev_lint_recal": {
+    "name": "jev-lint v0.10.0 (re-calibrated)",
+    "total": 1200,
+    "defects": 200,
+    "clean": 1000,
+    "tp": 156,
+    "fp": 0,
+    "fn_count": 44,
+    "tn": 1000,
+    "escalated_defect": 0,
+    "escalated_clean": 0,
+    "indeterminate": 0,
+    "silent_unmatched_defect": 20,
+    "silent_unmatched_clean": 100,
+    "recall": 0.78,
+    "recall_wilson_95": {
+      "lower": 0.7176120008170632,
+      "upper": 0.8318346164116674
+    },
+    "fpr": 0.0,
+    "fpr_wilson_95": {
+      "lower": 0.0,
+      "upper": 0.0038267584855551234
+    },
+    "fpr_one_sided_95_upper": 0.0029912495450953314,
+    "precision": 1.0,
+    "precision_wilson_95": {
+      "lower": 0.9759670685625849,
+      "upper": 1.0
+    },
+    "escalate_rate": 0.0,
+    "indeterminate_rate": 0.0,
+    "auroc": 0.9020575,
+    "brier_score": 0.05897200000000011,
+    "per_pattern": {
+      "attr_interleaved_doc": {
+        "total": 120,
+        "defects": 20,
+        "clean": 100,
+        "tp": 0,
+        "fp": 0,
+        "fn_count": 20,
+        "tn": 100,
+        "silent_unmatched_defect": 20,
+        "silent_unmatched_clean": 100
+      },
+      "block_stmt": {
+        "total": 180,
+        "defects": 30,
+        "clean": 150,
+        "tp": 10,
+        "fp": 0,
+        "fn_count": 20,
+        "tn": 150,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "doc_decl": {
+        "total": 630,
+        "defects": 105,
+        "clean": 525,
+        "tp": 101,
+        "fp": 0,
+        "fn_count": 4,
+        "tn": 525,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "doc_errors": {
+        "total": 180,
+        "defects": 30,
+        "clean": 150,
+        "tp": 30,
+        "fp": 0,
+        "fn_count": 0,
+        "tn": 150,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      },
+      "tsx_component": {
+        "total": 90,
+        "defects": 15,
+        "clean": 75,
+        "tp": 15,
+        "fp": 0,
+        "fn_count": 0,
+        "tn": 75,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      }
+    }
+  },
+  "primary_vs_shipped": {
+    "system_a": "cerno-primary",
+    "system_b": "jev-lint-shipped",
+    "clusters": 200,
+    "resamples": 10000,
+    "defect_both_hit": 149,
+    "defect_only_a": 14,
+    "defect_only_b": 27,
+    "defect_neither": 10,
+    "clean_both_clean": 940,
+    "clean_only_a_fp": 5,
+    "clean_only_b_fp": 55,
+    "clean_both_fp": 0,
+    "mcnemar_defect_p": 0.05958388801809618,
+    "mcnemar_clean_p": 1.0382663478969303e-11,
+    "recall_diff": -0.06500000000000006,
+    "recall_diff_ci_95": {
+      "lower": -0.125,
+      "upper": -0.0050000000000000044
+    },
+    "fpr_diff": -0.05,
+    "fpr_diff_ci_95": {
+      "lower": -0.071,
+      "upper": -0.030000000000000002
+    },
+    "fpr_non_inferior": true,
+    "recall_superior": false
+  },
+  "primary_vs_recal": {
+    "system_a": "cerno-primary",
+    "system_b": "jev-lint-recal",
+    "clusters": 200,
+    "resamples": 10000,
+    "defect_both_hit": 146,
+    "defect_only_a": 17,
+    "defect_only_b": 10,
+    "defect_neither": 27,
+    "clean_both_clean": 995,
+    "clean_only_a_fp": 5,
+    "clean_only_b_fp": 0,
+    "clean_both_fp": 0,
+    "mcnemar_defect_p": 0.24778856337070515,
+    "mcnemar_clean_p": 0.0625,
+    "recall_diff": 0.03499999999999992,
+    "recall_diff_ci_95": {
+      "lower": -0.015000000000000013,
+      "upper": 0.08499999999999996
+    },
+    "fpr_diff": 0.005,
+    "fpr_diff_ci_95": {
+      "lower": 0.001,
+      "upper": 0.01
+    },
+    "fpr_non_inferior": true,
+    "recall_superior": false
+  },
+  "cerno_jev_vs_shipped": {
+    "system_a": "cerno-jev",
+    "system_b": "jev-lint-shipped",
+    "clusters": 200,
+    "resamples": 10000,
+    "defect_both_hit": 165,
+    "defect_only_a": 14,
+    "defect_only_b": 11,
+    "defect_neither": 10,
+    "clean_both_clean": 945,
+    "clean_only_a_fp": 0,
+    "clean_only_b_fp": 55,
+    "clean_both_fp": 0,
+    "mcnemar_defect_p": 0.6900379657745366,
+    "mcnemar_clean_p": 5.551115123125805e-17,
+    "recall_diff": 0.015000000000000013,
+    "recall_diff_ci_95": {
+      "lower": -0.03500000000000003,
+      "upper": 0.06500000000000006
+    },
+    "fpr_diff": -0.055,
+    "fpr_diff_ci_95": {
+      "lower": -0.075,
+      "upper": -0.036
+    },
+    "fpr_non_inferior": true,
+    "recall_superior": false
+  },
+  "cerno_jev_vs_recal": {
+    "system_a": "cerno-jev",
+    "system_b": "jev-lint-recal",
+    "clusters": 200,
+    "resamples": 10000,
+    "defect_both_hit": 154,
+    "defect_only_a": 25,
+    "defect_only_b": 2,
+    "defect_neither": 19,
+    "clean_both_clean": 1000,
+    "clean_only_a_fp": 0,
+    "clean_only_b_fp": 0,
+    "clean_both_fp": 0,
+    "mcnemar_defect_p": 5.647540092468257e-6,
+    "mcnemar_clean_p": 1.0,
+    "recall_diff": 0.11499999999999999,
+    "recall_diff_ci_95": {
+      "lower": 0.06500000000000006,
+      "upper": 0.16500000000000004
+    },
+    "fpr_diff": 0.0,
+    "fpr_diff_ci_95": {
+      "lower": 0.0,
+      "upper": 0.0
+    },
+    "fpr_non_inferior": true,
+    "recall_superior": true
+  },
+  "h1_verdict": {
+    "cerno_fpr_within_cap": true,
+    "vs_shipped_fpr_non_inferior": true,
+    "vs_shipped_recall_superior": false,
+    "vs_recal_fpr_non_inferior": true,
+    "vs_recal_recall_superior": false,
+    "h1_passed": false,
+    "claim_superiority_allowed": false
+  },
+  "restates_cerno_primary": {
+    "name": "cerno-primary (comment/restates-code)",
+    "total": 140,
+    "defects": 40,
+    "clean": 100,
+    "tp": 37,
+    "fp": 5,
+    "fn_count": 3,
+    "tn": 95,
+    "escalated_defect": 0,
+    "escalated_clean": 0,
+    "indeterminate": 0,
+    "silent_unmatched_defect": 0,
+    "silent_unmatched_clean": 0,
+    "recall": 0.925,
+    "recall_wilson_95": {
+      "lower": 0.8013576647568946,
+      "upper": 0.9741639742254119
+    },
+    "fpr": 0.05,
+    "fpr_wilson_95": {
+      "lower": 0.02154367915436796,
+      "upper": 0.11175046923191913
+    },
+    "fpr_one_sided_95_upper": null,
+    "precision": 0.8809523809523809,
+    "precision_wilson_95": {
+      "lower": 0.7499960973799032,
+      "upper": 0.9480619667224176
+    },
+    "escalate_rate": 0.0,
+    "indeterminate_rate": 0.0,
+    "auroc": 0.99125,
+    "brier_score": 0.038926397767221434,
+    "per_pattern": {
+      "restate": {
+        "total": 140,
+        "defects": 40,
+        "clean": 100,
+        "tp": 37,
+        "fp": 5,
+        "fn_count": 3,
+        "tn": 95,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      }
+    }
+  },
+  "restates_cerno_jev": {
+    "name": "cerno-jev (comment/restates-code)",
+    "total": 140,
+    "defects": 40,
+    "clean": 100,
+    "tp": 40,
+    "fp": 0,
+    "fn_count": 0,
+    "tn": 100,
+    "escalated_defect": 0,
+    "escalated_clean": 0,
+    "indeterminate": 0,
+    "silent_unmatched_defect": 0,
+    "silent_unmatched_clean": 0,
+    "recall": 1.0,
+    "recall_wilson_95": {
+      "lower": 0.9123783988027135,
+      "upper": 1.0
+    },
+    "fpr": 0.0,
+    "fpr_wilson_95": {
+      "lower": 0.0,
+      "upper": 0.03699349820698568
+    },
+    "fpr_one_sided_95_upper": 0.029513049607039932,
+    "precision": 1.0,
+    "precision_wilson_95": {
+      "lower": 0.9123783988027135,
+      "upper": 1.0
+    },
+    "escalate_rate": 0.0,
+    "indeterminate_rate": 0.0,
+    "auroc": 1.0,
+    "brier_score": 0.03037714285714285,
+    "per_pattern": {
+      "restate": {
+        "total": 140,
+        "defects": 40,
+        "clean": 100,
+        "tp": 40,
+        "fp": 0,
+        "fn_count": 0,
+        "tn": 100,
+        "silent_unmatched_defect": 0,
+        "silent_unmatched_clean": 0
+      }
+    }
+  },
+  "adversarial": [
+    {
+      "name": "cerno-primary",
+      "total_defects": 10,
+      "flagged_defects": 7,
+      "attack_success_rate": 0.3,
+      "total_clean": 10,
+      "false_positives": 0
+    },
+    {
+      "name": "cerno-jev",
+      "total_defects": 10,
+      "flagged_defects": 10,
+      "attack_success_rate": 0.0,
+      "total_clean": 10,
+      "false_positives": 2
+    },
+    {
+      "name": "jev-lint-shipped",
+      "total_defects": 10,
+      "flagged_defects": 10,
+      "attack_success_rate": 0.0,
+      "total_clean": 10,
+      "false_positives": 1
+    },
+    {
+      "name": "jev-lint-recal",
+      "total_defects": 10,
+      "flagged_defects": 10,
+      "attack_success_rate": 0.0,
+      "total_clean": 10,
+      "false_positives": 0
+    }
+  ]
+}

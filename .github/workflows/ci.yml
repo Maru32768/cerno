@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
 
 permissions:
@@ -42,3 +42,7 @@ jobs:
         run: mise run test
       - name: Run offline evaluation smoke check
         run: mise run eval-smoke
+      - name: Run 2-language anchoring benchmark
+        run: mise run eval-anchoring
+      - name: Run T2 100% replay coverage gate
+        run: mise run eval-t2

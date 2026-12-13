@@ -1,0 +1,246 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to build and verify (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: cerno
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: cerno
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: cerno.exe
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p cerno
+
+      - name: Verify Windows binary has zero MSVC CRT DLL dependencies
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vcPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vcPath\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" |
+            Where-Object { $_.FullName -like "*Hostx64\x64\dumpbin.exe" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) {
+            throw "dumpbin.exe not found under Visual Studio installation"
+          }
+          $deps = & $dumpbin /dependents "target/${{ matrix.target }}/release/cerno.exe" | Out-String
+          Write-Host $deps
+          if ($deps -match "VCRUNTIME140" -or $deps -match "api-ms-win-crt-") {
+            throw "Found forbidden dynamic MSVC CRT dependency in release cerno.exe"
+          }
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          NAME="cerno-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${NAME}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${NAME}/"
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md "dist/${NAME}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.tag.outputs.tag }}"
+          $name = "cerno-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$name/"
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip" -Force
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/cerno-*.*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum cerno-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
+  smoke:
+    name: Clean Runner Smoke (${{ matrix.os }})
+    needs: publish
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install: false
+
+      - name: Install via mise github backend and run offline smoke (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mise use -g "github:Maru32768/cerno@${TAG}"
+          mise exec "github:Maru32768/cerno@${TAG}" -- cerno --version
+          mise exec "github:Maru32768/cerno@${TAG}" -- cerno info --json
+
+          TMPDIR="$(mktemp -d)"
+          cd "$TMPDIR"
+          git init -q
+          git config user.email "smoke@example.com"
+          git config user.name "Smoke"
+          mkdir -p src
+          printf 'pub fn a() {}\n' > src/lib.rs
+          git add .
+          git commit -qm "init"
+
+          # Zero staged changes -> exit 0
+          mise exec "github:Maru32768/cerno@${TAG}" -- cerno check --staged --format json
+
+          # Staged comment offline -> exit 3 with static DiagCode
+          printf '/// Returns true.\npub fn a() -> bool { true }\n' > src/lib.rs
+          git add src/lib.rs
+          set +e
+          mise exec "github:Maru32768/cerno@${TAG}" -- cerno check --staged --format json >out.json 2>err.txt
+          RC=$?
+          set -e
+          test "$RC" -eq 3
+          grep -q 'cerno\[E300\]' err.txt
+
+      - name: Install via mise github backend and run offline smoke (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $spec = "github:Maru32768/cerno@$env:TAG"
+          mise use -g $spec
+          mise exec $spec -- cerno --version
+          mise exec $spec -- cerno info --json
+
+          $tmp = Join-Path $env:RUNNER_TEMP "cerno-smoke"
+          New-Item -ItemType Directory -Force -Path "$tmp\src" | Out-Null
+          Set-Location $tmp
+          git init -q
+          git config user.email "smoke@example.com"
+          git config user.name "Smoke"
+          Set-Content -Path "src\lib.rs" -Value "pub fn a() {}"
+          git add .
+          git commit -qm "init"
+
+          mise exec $spec -- cerno check --staged --format json
+          if ($LASTEXITCODE -ne 0) { throw "expected exit 0 on empty staged diff, got $LASTEXITCODE" }
+
+          Set-Content -Path "src\lib.rs" -Value "/// Returns true.`npub fn a() -> bool { true }"
+          git add src\lib.rs
+          $ErrorActionPreference = "Continue"
+          $stderr = & mise exec $spec -- cerno check --staged --format json 2>&1 1>$null | Out-String
+          $rc = $LASTEXITCODE
+          $ErrorActionPreference = "Stop"
+          if ($rc -ne 3) { throw "expected exit 3 on offline staged comment, got $rc" }
+          if ($stderr -notmatch "cerno\[E300\]") { throw "expected cerno[E300] on stderr, got: $stderr" }

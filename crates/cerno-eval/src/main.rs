@@ -18,6 +18,10 @@ use cerno_eval::v3::{
     evaluate_canary_drift, mondrian_calibrate_rule, parse_manifest_bands, record_dataset_live,
     run_t2_coverage_gate,
 };
+use cerno_eval::v4::{
+    BOOTSTRAP_RESAMPLES, CompareTestInputs, JevLintCaseRecord, TestDatasetCase,
+    calibrate_jevlind_strict_mondrian, compare_frozen_test,
+};
 use cerno_eval::{EvalLabel, evaluate_replay, load_jsonl};
 use cerno_kernel::authority::{ProviderKind, Restrictions, VerifiedRepoTrust};
 use cerno_kernel::diag::DiagCode;
@@ -197,6 +201,38 @@ enum EvalCommand {
         allow_live_egress: bool,
         #[arg(long)]
         paid_tier_confirmed: bool,
+    },
+    /// Fit strict Mondrian alpha_clean cutoff on jev-lint calibration scores (offline).
+    CalibrateJevLint {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        records: PathBuf,
+        #[arg(long, default_value_t = 0.01)]
+        alpha_clean: f64,
+    },
+    /// Run ADR-0008 frozen test statistical comparison against jev-lint v0.10.0 (offline).
+    CompareTest {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        cerno_primary: PathBuf,
+        #[arg(long)]
+        cerno_jev: PathBuf,
+        #[arg(long)]
+        jev_lint: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, default_value = "gemini-decision-1")]
+        primary_model: String,
+        #[arg(long, default_value = "jev-1.14.0")]
+        jev_model: String,
+        #[arg(long)]
+        jev_recal_cutoff_ppm: u32,
+        #[arg(long, default_value_t = BOOTSTRAP_RESAMPLES)]
+        resamples: usize,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -826,6 +862,116 @@ fn run() -> ExitStatus {
                     emit_diag(DiagCode::InternalDefect);
                     ExitStatus::Internal
                 }
+            }
+        }
+        EvalCommand::CalibrateJevLint {
+            dataset,
+            records,
+            alpha_clean,
+        } => {
+            let Ok(cases): Result<Vec<DatasetCase>, _> = load_jsonl(&dataset) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(recs): Result<Vec<JevLintCaseRecord>, _> = load_jsonl(&records) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(cutoff_ppm) = calibrate_jevlind_strict_mondrian(&cases, &recs, alpha_clean)
+            else {
+                emit_diag(DiagCode::CalibrationBandInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let payload = serde_json::json!({
+                "alpha_clean": alpha_clean,
+                "jev_recal_cutoff_ppm": cutoff_ppm,
+            });
+            match serde_json::to_string_pretty(&payload) {
+                Ok(json) if write_stdout_line(&json).is_ok() => ExitStatus::Ok,
+                _ => {
+                    emit_diag(DiagCode::InternalDefect);
+                    ExitStatus::Internal
+                }
+            }
+        }
+        EvalCommand::CompareTest {
+            dataset,
+            cerno_primary,
+            cerno_jev,
+            jev_lint,
+            manifest,
+            primary_model,
+            jev_model,
+            jev_recal_cutoff_ppm,
+            resamples,
+            out,
+        } => {
+            let Ok(cases): Result<Vec<TestDatasetCase>, _> = load_jsonl(&dataset) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(primary_recs): Result<Vec<EvalRecord>, _> = load_jsonl(&cerno_primary) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(jev_recs): Result<Vec<EvalRecord>, _> = load_jsonl(&cerno_jev) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(jl_recs): Result<Vec<JevLintCaseRecord>, _> = load_jsonl(&jev_lint) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(man_text) = fs::read_to_string(&manifest) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(man): Result<CalibrationManifest, _> = serde_json::from_str(&man_text) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let (Ok(p_pin), Ok(j_pin)) = (
+                ModelPin::try_new(primary_model),
+                ModelPin::try_new(jev_model),
+            ) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(report) = compare_frozen_test(&CompareTestInputs {
+                cases: &cases,
+                cerno_primary_recs: &primary_recs,
+                cerno_jev_recs: &jev_recs,
+                jev_lint_recs: &jl_recs,
+                manifest: &man,
+                primary_model: &p_pin,
+                jev_model: &j_pin,
+                jev_recal_cutoff_ppm,
+                resamples,
+            }) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Ok(json) = serde_json::to_string_pretty(&report) else {
+                emit_diag(DiagCode::InternalDefect);
+                return ExitStatus::Internal;
+            };
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent()
+                    && fs::create_dir_all(parent).is_err()
+                {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                }
+                if fs::write(&out_path, format!("{json}\n")).is_err() {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                }
+            }
+            if write_stdout_line(&json).is_ok() {
+                ExitStatus::Ok
+            } else {
+                emit_diag(DiagCode::InternalDefect);
+                ExitStatus::Internal
             }
         }
     }
