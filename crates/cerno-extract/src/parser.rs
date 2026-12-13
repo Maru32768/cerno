@@ -8,7 +8,7 @@ use crate::{
 };
 
 #[derive(Clone, Debug)]
-struct RawComment {
+struct RawComment<'tree> {
     start_byte: usize,
     end_byte: usize,
     start_line: u32,
@@ -18,7 +18,7 @@ struct RawComment {
     line_prefix: Option<&'static str>,
     is_dynamic_doc: bool,
     parent_id: usize,
-    node_id: usize,
+    node: Node<'tree>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -31,17 +31,20 @@ fn overlaps_any(start: usize, end: usize, ranges: &[ByteRange]) -> bool {
     ranges.iter().any(|r| start < r.end && r.start < end)
 }
 
-fn node_span(node: Node<'_>, trimmed_end_byte: usize, bytes: &[u8]) -> TextSpan {
-    let start_byte = node.start_byte();
-    let end_byte = trimmed_end_byte.max(start_byte);
-    let start_line = u32::try_from(node.start_position().row).unwrap_or(u32::MAX) + 1;
-    let end_line = compute_end_line(bytes, start_byte, end_byte, start_line);
+fn span_from_bytes(bytes: &[u8], start_byte: usize, end_byte: usize, start_line: u32) -> TextSpan {
+    let clamped_end = end_byte.max(start_byte);
+    let end_line = compute_end_line(bytes, start_byte, clamped_end, start_line);
     TextSpan {
         start_byte,
-        end_byte,
+        end_byte: clamped_end,
         start_line,
         end_line,
     }
+}
+
+fn node_span(node: Node<'_>, trimmed_end_byte: usize, bytes: &[u8]) -> TextSpan {
+    let start_line = u32::try_from(node.start_position().row).unwrap_or(u32::MAX) + 1;
+    span_from_bytes(bytes, node.start_byte(), trimmed_end_byte, start_line)
 }
 
 fn compute_end_line(bytes: &[u8], start_byte: usize, end_byte: usize, start_line: u32) -> u32 {
@@ -107,14 +110,15 @@ fn inspect_rust_doc_attribute(node: Node<'_>, bytes: &[u8]) -> Option<(bool, boo
 }
 
 /// Iterative CST walk using `TreeCursor` with explicit depth cap (zero recursion stack overflow).
-fn collect_raw_comments_and_errors(
-    root: Node<'_>,
+/// Retains `Node<'tree>` handles directly so anchor association runs in O(N) total time.
+fn collect_raw_comments_and_errors<'tree>(
+    root: Node<'tree>,
     bytes: &[u8],
     lang: Language,
-) -> Result<(Vec<RawComment>, Vec<ByteRange>), ExtractError> {
+) -> Result<(Vec<RawComment<'tree>>, Vec<ByteRange>), ExtractError> {
     let mut comments = Vec::new();
     let mut errors = Vec::new();
-    let mut cursor: TreeCursor<'_> = root.walk();
+    let mut cursor: TreeCursor<'tree> = root.walk();
     let mut depth: usize = 0;
 
     loop {
@@ -152,7 +156,7 @@ fn collect_raw_comments_and_errors(
                         line_prefix: Some(prefix),
                         is_dynamic_doc: false,
                         parent_id: node.parent().map_or(0, |p| p.id()),
-                        node_id: node.id(),
+                        node,
                     });
                 } else if kind == "block_comment" {
                     let text = node.utf8_text(bytes).unwrap_or("");
@@ -168,7 +172,7 @@ fn collect_raw_comments_and_errors(
                         line_prefix: None,
                         is_dynamic_doc: false,
                         parent_id: node.parent().map_or(0, |p| p.id()),
-                        node_id: node.id(),
+                        node,
                     });
                 } else if let Some((is_inner_doc, is_dynamic_doc)) =
                     inspect_rust_doc_attribute(node, bytes)
@@ -184,7 +188,7 @@ fn collect_raw_comments_and_errors(
                         line_prefix: None,
                         is_dynamic_doc,
                         parent_id: node.parent().map_or(0, |p| p.id()),
-                        node_id: node.id(),
+                        node,
                     });
                 }
             }
@@ -207,7 +211,7 @@ fn collect_raw_comments_and_errors(
                         line_prefix: is_line.then_some("//"),
                         is_dynamic_doc: false,
                         parent_id: node.parent().map_or(0, |p| p.id()),
-                        node_id: node.id(),
+                        node,
                     });
                 }
             }
@@ -227,20 +231,23 @@ fn collect_raw_comments_and_errors(
 }
 
 #[derive(Clone, Debug)]
-struct MergedComment {
+struct MergedComment<'tree> {
     span: TextSpan,
     is_doc: bool,
     is_inner_doc: bool,
     is_dynamic_doc: bool,
-    first_node_id: usize,
-    last_node_id: usize,
+    first_node: Node<'tree>,
+    last_node: Node<'tree>,
 }
 
 /// Merges consecutive same-prefix line comments on adjacent lines within the same CST parent.
 /// Deterministic excluded lines (license headers, directives, dividers) are never merged with
 /// adjacent comments so a directive line cannot swallow a real semantic comment on the next line.
-fn merge_adjacent_line_comments(raws: &[RawComment], bytes: &[u8]) -> Vec<MergedComment> {
-    let mut merged: Vec<MergedComment> = Vec::new();
+fn merge_adjacent_line_comments<'tree>(
+    raws: &[RawComment<'tree>],
+    bytes: &[u8],
+) -> Vec<MergedComment<'tree>> {
+    let mut merged: Vec<MergedComment<'tree>> = Vec::new();
     let mut last_prefix: Option<&'static str> = None;
     let mut last_parent: usize = 0;
     let mut last_excluded = false;
@@ -269,7 +276,7 @@ fn merge_adjacent_line_comments(raws: &[RawComment], bytes: &[u8]) -> Vec<Merged
             if let Some(prev) = merged.last_mut() {
                 prev.span.end_byte = r.end_byte;
                 prev.span.end_line = r.end_line;
-                prev.last_node_id = r.node_id;
+                prev.last_node = r.node;
             }
         } else {
             merged.push(MergedComment {
@@ -282,8 +289,8 @@ fn merge_adjacent_line_comments(raws: &[RawComment], bytes: &[u8]) -> Vec<Merged
                 is_doc: r.is_doc,
                 is_inner_doc: r.is_inner_doc,
                 is_dynamic_doc: r.is_dynamic_doc,
-                first_node_id: r.node_id,
-                last_node_id: r.node_id,
+                first_node: r.node,
+                last_node: r.node,
             });
             last_prefix = r.line_prefix;
             last_parent = r.parent_id;
@@ -294,22 +301,10 @@ fn merge_adjacent_line_comments(raws: &[RawComment], bytes: &[u8]) -> Vec<Merged
     merged
 }
 
-/// Iteratively locates a node by its CST `id` within `root` (zero recursion).
-fn find_node_by_id<'a>(root: Node<'a>, target_id: usize) -> Option<Node<'a>> {
-    let mut cursor = root.walk();
-    loop {
-        let n = cursor.node();
-        if n.id() == target_id {
-            return Some(n);
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return None;
-            }
-        }
+fn is_attribute_or_decorator(node: Node<'_>, lang: Language) -> bool {
+    match lang {
+        Language::Rust => node.kind() == "attribute_item",
+        Language::TypeScript | Language::Tsx => node.kind() == "decorator",
     }
 }
 
@@ -333,50 +328,112 @@ fn has_blank_line_between(bytes: &[u8], from: usize, to: usize) -> bool {
     newline_count >= 2
 }
 
+struct AnchorMatch<'tree> {
+    node: Node<'tree>,
+    /// Earliest byte of intervening attributes/decorators attached after the comment (or `node.start_byte()`).
+    span_start_byte: usize,
+    span_start_line: u32,
+}
+
 /// Finds the code node a comment describes:
-/// 1. Inner doc comments (`//!` / `/*!`) anchor to their enclosing parent block/module.
+/// 1. Inner doc comments (`//!` / `/*!` / `#![doc = "..."]`) anchor to their enclosing parent block/module.
 /// 2. Trailing same-line comments anchor to the preceding sibling on that line.
 /// 3. Leading comments walk transparently across attributes/decorators/intervening doc comments
-///    to attach to the following declaration/statement (closing `jev-lint` L3).
-fn find_anchor_node<'a>(
-    first_node: Node<'a>,
-    last_node: Node<'a>,
-    merged: &MergedComment,
+///    to attach to the following declaration/statement, retaining intervening attributes in the anchor span.
+fn find_anchor_node<'tree>(
+    merged: &MergedComment<'tree>,
     bytes: &[u8],
     lang: Language,
-) -> Option<Node<'a>> {
+) -> Option<AnchorMatch<'tree>> {
     if merged.is_inner_doc {
-        return first_node.parent();
+        let parent = merged.first_node.parent()?;
+        let start_line = u32::try_from(parent.start_position().row).unwrap_or(u32::MAX) + 1;
+        return Some(AnchorMatch {
+            node: parent,
+            span_start_byte: parent.start_byte(),
+            span_start_line: start_line,
+        });
     }
 
     // Check trailing same-line comment (non-doc comment on the same line as a preceding sibling).
     if !merged.is_doc
-        && let Some(prev) = first_node.prev_sibling()
+        && let Some(prev) = merged.first_node.prev_sibling()
     {
         let prev_end_line = u32::try_from(prev.end_position().row).unwrap_or(u32::MAX) + 1;
         if prev_end_line == merged.span.start_line
             && !is_skippable_between_comment_and_anchor(prev, lang)
         {
-            return Some(prev);
+            let start_line = u32::try_from(prev.start_position().row).unwrap_or(u32::MAX) + 1;
+            return Some(AnchorMatch {
+                node: prev,
+                span_start_byte: prev.start_byte(),
+                span_start_line: start_line,
+            });
         }
     }
 
     // Walk forward transparently across intervening attributes/decorators/comments.
-    let mut cur = last_node.next_sibling();
+    let mut cur = merged.last_node.next_sibling();
     let mut prev_end_byte = merged.span.end_byte;
+    let mut first_attr: Option<(usize, u32)> = None;
     while let Some(sib) = cur {
         if !merged.is_doc && has_blank_line_between(bytes, prev_end_byte, sib.start_byte()) {
             return None;
         }
         if is_skippable_between_comment_and_anchor(sib, lang) {
+            if is_attribute_or_decorator(sib, lang) && first_attr.is_none() {
+                let line = u32::try_from(sib.start_position().row).unwrap_or(u32::MAX) + 1;
+                first_attr = Some((sib.start_byte(), line));
+            }
             prev_end_byte = sib.end_byte();
             cur = sib.next_sibling();
             continue;
         }
-        return Some(sib);
+        let (span_start_byte, span_start_line) = first_attr.unwrap_or_else(|| {
+            let line = u32::try_from(sib.start_position().row).unwrap_or(u32::MAX) + 1;
+            (sib.start_byte(), line)
+        });
+        return Some(AnchorMatch {
+            node: sib,
+            span_start_byte,
+            span_start_line,
+        });
     }
 
     None
+}
+
+/// Collects leading attributes/decorators attached directly before the anchor's sibling chain
+/// (including attributes placed above the comment itself, e.g. `#[repr(packed)]\n/// doc\nstruct S;`).
+fn preceding_attached_attributes<'a>(
+    first_comment_node: Node<'_>,
+    bytes: &'a [u8],
+    lang: Language,
+) -> Vec<&'a [u8]> {
+    let mut attrs = Vec::new();
+    let mut cur = first_comment_node.prev_sibling();
+    let mut next_start = first_comment_node.start_byte();
+    while let Some(sib) = cur {
+        if has_blank_line_between(bytes, sib.end_byte(), next_start) {
+            break;
+        }
+        if is_attribute_or_decorator(sib, lang) {
+            if let Some(slice) = bytes.get(sib.start_byte()..sib.end_byte()) {
+                attrs.push(slice);
+            }
+            next_start = sib.start_byte();
+            cur = sib.prev_sibling();
+            continue;
+        }
+        if is_skippable_between_comment_and_anchor(sib, lang) {
+            next_start = sib.start_byte();
+            cur = sib.prev_sibling();
+            continue;
+        }
+        break;
+    }
+    attrs.reverse();
+    attrs
 }
 
 /// Extracts a stable symbol name (including enclosing `impl`/class qualification when present)
@@ -475,8 +532,14 @@ fn find_enclosing_container_name(node: Node<'_>, bytes: &[u8], lang: Language) -
     None
 }
 
-/// Finds the enclosing function/class/impl item for L1Enclosing context digest.
-fn enclosing_context_bytes<'a>(anchor: Node<'a>, bytes: &'a [u8], lang: Language) -> &'a [u8] {
+/// Finds the enclosing function/class/impl item for L1Enclosing context digest, including any
+/// leading sibling attributes/decorators directly attached to that item.
+fn enclosing_context_bytes<'a>(
+    anchor: Node<'a>,
+    anchor_span_start: usize,
+    bytes: &'a [u8],
+    lang: Language,
+) -> &'a [u8] {
     let mut cur = Some(anchor);
     while let Some(n) = cur {
         let is_enclosing = match lang {
@@ -499,12 +562,17 @@ fn enclosing_context_bytes<'a>(anchor: Node<'a>, bytes: &'a [u8], lang: Language
             ),
         };
         if is_enclosing {
-            return bytes.get(n.start_byte()..n.end_byte()).unwrap_or(&[]);
+            let start = if n.id() == anchor.id() {
+                anchor_span_start.min(n.start_byte())
+            } else {
+                n.start_byte()
+            };
+            return bytes.get(start..n.end_byte()).unwrap_or(&[]);
         }
         cur = n.parent();
     }
     bytes
-        .get(anchor.start_byte()..anchor.end_byte())
+        .get(anchor_span_start.min(anchor.start_byte())..anchor.end_byte())
         .unwrap_or(&[])
 }
 
@@ -577,32 +645,44 @@ pub fn parse_and_extract(
             continue;
         }
 
-        let first_node = find_node_by_id(root, m.first_node_id);
-        let last_node = find_node_by_id(root, m.last_node_id);
-        let anchor_opt = match (first_node, last_node) {
-            (Some(f), Some(l)) => find_anchor_node(f, l, m, norm_bytes, lang),
-            _ => None,
-        };
-
-        let Some(anchor) = anchor_opt else {
+        let Some(anchor_match) = find_anchor_node(m, norm_bytes, lang) else {
             tally.unbound += 1;
             continue;
         };
 
-        if overlaps_any(anchor.start_byte(), anchor.end_byte(), &error_ranges) {
+        let anchor = anchor_match.node;
+        if overlaps_any(
+            anchor_match.span_start_byte,
+            anchor.end_byte(),
+            &error_ranges,
+        ) {
             tally.unbound += 1;
             unparseable_spans.push(m.span);
             continue;
         }
 
-        let anchor_span = node_span(anchor, anchor.end_byte(), norm_bytes);
+        let anchor_span = span_from_bytes(
+            norm_bytes,
+            anchor_match.span_start_byte,
+            anchor.end_byte(),
+            anchor_match.span_start_line,
+        );
         let anchor_text = normalized
             .get(anchor_span.start_byte..anchor_span.end_byte)
             .unwrap_or("")
             .to_string();
         let owner_symbol = extract_symbol_name(anchor, norm_bytes, lang);
-        let ctx_bytes = enclosing_context_bytes(anchor, norm_bytes, lang);
-        let context_digest = Digest256::from_parts("cerno.ctx.l1.v1", &[ctx_bytes]);
+        let ctx_bytes =
+            enclosing_context_bytes(anchor, anchor_match.span_start_byte, norm_bytes, lang);
+        let leading_attrs = if m.is_inner_doc {
+            Vec::new()
+        } else {
+            preceding_attached_attributes(m.first_node, norm_bytes, lang)
+        };
+        let mut ctx_parts: Vec<&[u8]> = Vec::with_capacity(leading_attrs.len() + 1);
+        ctx_parts.extend(leading_attrs);
+        ctx_parts.push(ctx_bytes);
+        let context_digest = Digest256::from_parts("cerno.ctx.l1.v1", &ctx_parts);
 
         tally.selected += 1;
         subjects.push(CommentSubject {

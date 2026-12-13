@@ -32,7 +32,11 @@ pub fn strip_comment_delimiters(raw: &str) -> String {
 /// `ExcludeReason` buckets so the accounting denominator remains 100% closed.
 pub fn classify_deterministic_exclude(raw_comment: &str, start_line: u32) -> Option<ExcludeReason> {
     let trimmed = raw_comment.trim();
-    if start_line == 1 && trimmed.starts_with("#!") {
+    // Exclude Unix shebangs on line 1, but never Rust inner attributes like `#![doc = "..."]`.
+    if start_line == 1
+        && let Some(rest) = trimmed.strip_prefix("#!")
+        && !rest.trim_start().starts_with('[')
+    {
         return Some(ExcludeReason::Directive);
     }
 

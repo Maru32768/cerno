@@ -398,6 +398,100 @@ fn secret_bearing_subject_is_unjudgeable_and_redacted_in_blind_packets() {
 }
 
 #[test]
+fn base_mode_still_enumerates_untracked_files_when_show_untracked_files_is_no() {
+    let repo = init_repo();
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    fs::write(repo.path().join("src/lib.rs"), "pub fn init() {}\n").unwrap();
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-m", "init"]);
+    git_ok(repo.path(), &["config", "status.showUntrackedFiles", "no"]);
+
+    fs::write(
+        repo.path().join("src/new_untracked.ts"),
+        "// Computes price.\nexport function price() { return 10; }\n",
+    )
+    .unwrap();
+
+    let out = run_cerno(
+        repo.path(),
+        &["check", "--base", "HEAD", "--format", "json"],
+    );
+    assert_eq!(out.status.code(), Some(3));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    assert!(cases.iter().all(|c| c["path"] == "src/new_untracked.ts"));
+}
+
+#[test]
+fn secret_named_symbol_never_leaks_to_stdout_and_human_shows_unjudgeable_reason() {
+    let repo = init_repo();
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    fs::write(repo.path().join("src/lib.rs"), "pub fn init() {}\n").unwrap();
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-m", "init"]);
+
+    let secret_sym = "ghp_secret_token_identifier";
+    let src = format!("/// Key helper.\npub fn {secret_sym}() {{}}\n");
+    fs::write(repo.path().join("src/lib.rs"), src).unwrap();
+    git_ok(repo.path(), &["add", "src/lib.rs"]);
+
+    let json_out = run_cerno(repo.path(), &["check", "--staged", "--format", "json"]);
+    assert_eq!(json_out.status.code(), Some(0));
+    let json_text = String::from_utf8_lossy(&json_out.stdout);
+    assert!(!json_text.contains(secret_sym));
+
+    let human_out = run_cerno(repo.path(), &["check", "--staged", "--format", "human"]);
+    assert_eq!(human_out.status.code(), Some(0));
+    let human_text = String::from_utf8_lossy(&human_out.stdout);
+    assert!(!human_text.contains(secret_sym));
+    assert!(human_text.contains("Unjudgeable::SecretSuspected"));
+}
+
+#[test]
+fn blind_packets_refuses_to_overwrite_resolution_ledger() {
+    let repo = init_repo();
+    fs::create_dir_all(repo.path().join(".cerno")).unwrap();
+    let ledger_path = repo.path().join(".cerno/resolutions.jsonl");
+    let original = "";
+    fs::write(&ledger_path, original).unwrap();
+    fs::write(repo.path().join("README.md"), "# cerno\n").unwrap();
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-m", "init"]);
+
+    let out = run_cerno(
+        repo.path(),
+        &[
+            "check",
+            "--base",
+            "HEAD",
+            "--blind-packets",
+            ".cerno/resolutions.jsonl",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(fs::read_to_string(&ledger_path).unwrap(), original);
+}
+
+#[test]
+fn unsupported_file_change_does_not_inflate_comment_tally() {
+    let repo = init_repo();
+    fs::write(repo.path().join("README.md"), "# initial\n").unwrap();
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-m", "init"]);
+
+    fs::write(repo.path().join("README.md"), "# updated\n").unwrap();
+    git_ok(repo.path(), &["add", "README.md"]);
+
+    let out = run_cerno(repo.path(), &["check", "--staged", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["comment_tally"]["enumerated"], 0);
+    assert_eq!(report["skipped_files"]["UnsupportedLanguage"], 1);
+    assert_eq!(report["case_tally"]["expected_cases"], 0);
+}
+
+#[test]
 fn merge_conflict_index_stage_exits_two_with_static_diag() {
     let repo = init_repo();
     fs::create_dir_all(repo.path().join("src")).unwrap();

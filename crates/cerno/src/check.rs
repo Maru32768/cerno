@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use cerno_extract::{
     CommentSubject, ExtractError, detect_language, extract_file, select_changed_subjects,
@@ -11,8 +12,7 @@ use cerno_kernel::authority::{
 use cerno_kernel::diag::DiagCode;
 use cerno_kernel::exit::{ExitStatus, UnjudgeablePolicy, exit_of};
 use cerno_kernel::gate::{
-    Cause, DefectCause, Judgment, ResolutionKind, RiskFeature, TransientCause, UnitOutcome,
-    UnjudgeableReason,
+    Cause, DefectCause, RiskFeature, TransientCause, UnitOutcome, UnjudgeableReason,
 };
 use cerno_kernel::hygiene::{
     compute_premise_digest, contains_suspected_secret, extract_risk_features, is_denied_secret_path,
@@ -22,7 +22,9 @@ use cerno_kernel::review::{HandoffTrigger, ReviewPacket};
 use cerno_kernel::tally::{CaseTally, CommentTally, ExcludeReason};
 use serde::Serialize;
 
-use crate::git::{ChangedFilePayload, GitError, collect_base, collect_staged};
+use crate::git::{
+    ChangedFilePayload, GitError, RESOLUTIONS_REL_PATH, collect_base, collect_staged,
+};
 use crate::ledger::ResolutionLedger;
 use crate::rules::{RuleSpec, builtin_comment_rules};
 
@@ -68,6 +70,7 @@ pub struct CheckReport {
     pub schema: &'static str,
     pub complete: bool,
     pub exit_code: u8,
+    pub skipped_files: BTreeMap<ExcludeReason, u64>,
     pub comment_tally: CommentTally,
     pub case_tally: CaseTally,
     pub blind_packets_count: usize,
@@ -86,6 +89,38 @@ fn add_excluded(tally: &mut CommentTally, reason: ExcludeReason, count: u64) {
     if count > 0 {
         *tally.excluded.entry(reason).or_insert(0) += count;
     }
+}
+
+fn add_skipped_file(skipped: &mut BTreeMap<ExcludeReason, u64>, reason: ExcludeReason) {
+    *skipped.entry(reason).or_insert(0) += 1;
+}
+
+fn push_indeterminate_case(
+    cases: &mut Vec<CaseReport>,
+    expected_cases: &mut u64,
+    rule: &RuleSpec,
+    domain: &str,
+    path: &RepoRelPath,
+    lines: (u32, u32),
+    cause: Cause,
+) {
+    let (start_line, end_line) = lines;
+    *expected_cases += 1;
+    let line_bytes = start_line.to_le_bytes();
+    cases.push(CaseReport {
+        premise_digest: Digest256::from_parts(domain, &[path.as_str().as_bytes(), &line_bytes]),
+        rule_id: rule.id.clone(),
+        path: path.clone(),
+        owner_symbol: None,
+        start_line,
+        end_line,
+        outcome: UnitOutcome::Indeterminate {
+            cause,
+            severity: rule.severity,
+        },
+        risk_features: Vec::new(),
+        remediation_hint: rule.remediation_hint,
+    });
 }
 
 fn build_blind_packet(
@@ -120,22 +155,14 @@ fn build_blind_packet(
     }
 }
 
-fn format_outcome_label(outcome: UnitOutcome) -> &'static str {
+fn format_outcome_label(outcome: UnitOutcome) -> String {
     match outcome {
-        UnitOutcome::Resolved { kind, .. } => match kind {
-            ResolutionKind::Confirmed => "Resolved(Confirmed)",
-            ResolutionKind::Dismissed => "Resolved(Dismissed)",
-            ResolutionKind::Unresolved => "Resolved(Unresolved)",
-        },
-        UnitOutcome::Judged { judgment, .. } => match judgment {
-            Judgment::Flag => "Flag",
-            Judgment::Pass => "Pass",
-            Judgment::Escalate => "Escalate",
-        },
+        UnitOutcome::Resolved { kind, .. } => format!("Resolved({kind:?})"),
+        UnitOutcome::Judged { judgment, .. } => format!("{judgment:?}"),
         UnitOutcome::Indeterminate { cause, .. } => match cause {
-            Cause::Transient(_) => "Indeterminate(Transient)",
-            Cause::Unjudgeable(_) => "Indeterminate(Unjudgeable)",
-            Cause::Defect(_) => "Indeterminate(Defect)",
+            Cause::Transient(reason) => format!("Indeterminate(Transient::{reason:?})"),
+            Cause::Unjudgeable(reason) => format!("Indeterminate(Unjudgeable::{reason:?})"),
+            Cause::Defect(reason) => format!("Indeterminate(Defect::{reason:?})"),
         },
     }
 }
@@ -162,7 +189,7 @@ fn render_human(report: &CheckReport) -> String {
         report.case_tally.defect,
     ));
     for c in &report.cases {
-        let sym = c.owner_symbol.as_deref().unwrap_or("<anonymous>");
+        let sym = c.owner_symbol.as_deref().unwrap_or("<redacted-or-anon>");
         lines.push(format!(
             "  {}:{}-{} [{}] {} ({})",
             c.path.as_str(),
@@ -180,6 +207,64 @@ fn render_human(report: &CheckReport) -> String {
         ));
     }
     lines.join("\n")
+}
+
+/// Lexically resolves `.` and `..` and canonicalizes the deepest existing ancestor so path
+/// comparisons catch relative/symlink aliases even when the leaf file does not exist yet.
+fn resolve_path_for_comparison(base: &Path, raw: &Path) -> PathBuf {
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let mut existing = normalized.as_path();
+    let mut suffix_parts = Vec::new();
+    loop {
+        if existing.exists() {
+            if let Ok(canon) = fs::canonicalize(existing) {
+                let mut resolved = canon;
+                for part in suffix_parts.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return resolved;
+            }
+            return normalized;
+        }
+        let Some(name) = existing.file_name() else {
+            return normalized;
+        };
+        suffix_parts.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+            _ => return normalized,
+        }
+    }
+}
+
+fn paths_target_same_file(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_ascii_lowercase() == b.to_string_lossy().to_ascii_lowercase()
+    } else {
+        a == b
+    }
+}
+
+/// Prevents `--blind-packets` from overwriting the read-only `.cerno/resolutions.jsonl` ledger (ADR-0005 §3).
+fn targets_resolution_ledger(cwd: &Path, repo_root: &Path, packet_path: &Path) -> bool {
+    let resolved_target = resolve_path_for_comparison(cwd, packet_path);
+    let resolved_ledger = resolve_path_for_comparison(repo_root, Path::new(RESOLUTIONS_REL_PATH));
+    paths_target_same_file(&resolved_target, &resolved_ledger)
 }
 
 fn write_blind_packets_file(path: &Path, packets: &[ReviewPacket]) -> Result<(), ()> {
@@ -214,6 +299,7 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
             GitError::NotAGitRepository
             | GitError::InvalidRevision
             | GitError::MergeConflict
+            | GitError::InvalidPath
             | GitError::BareRepository,
         ) => {
             return CheckExecution {
@@ -231,6 +317,16 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
         }
     };
 
+    if let Some(packet_path) = &opts.blind_packets
+        && targets_resolution_ledger(cwd, &snapshot.repo_root, packet_path)
+    {
+        return CheckExecution {
+            status: ExitStatus::UsageOrConfig,
+            diag: Some(DiagCode::ConfigInvalid),
+            stdout: None,
+        };
+    }
+
     let ledger = match ResolutionLedger::parse(snapshot.resolutions_bytes.as_deref()) {
         Ok(l) => l,
         Err(_) => {
@@ -243,6 +339,13 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
     };
 
     let Ok(rules) = builtin_comment_rules() else {
+        return CheckExecution {
+            status: ExitStatus::Internal,
+            diag: Some(DiagCode::InternalDefect),
+            stdout: None,
+        };
+    };
+    let Some(first_rule) = rules.first() else {
         return CheckExecution {
             status: ExitStatus::Internal,
             diag: Some(DiagCode::InternalDefect),
@@ -278,7 +381,9 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
     });
     let mut budget = BudgetState::new();
 
+    let mut skipped_files: BTreeMap<ExcludeReason, u64> = BTreeMap::new();
     let mut comment_tally = CommentTally::empty();
+    let mut expected_cases: u64 = 0;
     let mut cases: Vec<CaseReport> = Vec::new();
     let mut blind_packets: Vec<ReviewPacket> = Vec::new();
     let mut had_panic = false;
@@ -287,13 +392,11 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
     for changed in &snapshot.changed_files {
         match &changed.payload {
             ChangedFilePayload::Submodule => {
-                comment_tally.enumerated += 1;
-                add_excluded(&mut comment_tally, ExcludeReason::Submodule, 1);
+                add_skipped_file(&mut skipped_files, ExcludeReason::Submodule);
                 continue;
             }
             ChangedFilePayload::BinaryOrTooLarge => {
-                comment_tally.enumerated += 1;
-                add_excluded(&mut comment_tally, ExcludeReason::BinaryOrTooLarge, 1);
+                add_skipped_file(&mut skipped_files, ExcludeReason::BinaryOrTooLarge);
                 continue;
             }
             ChangedFilePayload::Content {
@@ -302,8 +405,7 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                 is_untracked: _,
             } => {
                 let Some(lang) = detect_language(&changed.path) else {
-                    comment_tally.enumerated += 1;
-                    add_excluded(&mut comment_tally, ExcludeReason::UnsupportedLanguage, 1);
+                    add_skipped_file(&mut skipped_files, ExcludeReason::UnsupportedLanguage);
                     continue;
                 };
 
@@ -316,80 +418,43 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                 let after_ext = match after_res {
                     Err(_) => {
                         had_panic = true;
-                        comment_tally.enumerated += 1;
-                        comment_tally.unbound += 1;
-                        if let Some(first_rule) = rules.first() {
-                            cases.push(CaseReport {
-                                premise_digest: Digest256::from_parts(
-                                    "cerno.panic.v1",
-                                    &[changed.path.as_str().as_bytes()],
-                                ),
-                                rule_id: first_rule.id.clone(),
-                                path: changed.path.clone(),
-                                owner_symbol: None,
-                                start_line: 1,
-                                end_line: 1,
-                                outcome: UnitOutcome::Indeterminate {
-                                    cause: Cause::Defect(DefectCause::Panic),
-                                    severity: first_rule.severity,
-                                },
-                                risk_features: Vec::new(),
-                                remediation_hint: first_rule.remediation_hint,
-                            });
-                        }
+                        push_indeterminate_case(
+                            &mut cases,
+                            &mut expected_cases,
+                            first_rule,
+                            "cerno.panic.v1",
+                            &changed.path,
+                            (1, 1),
+                            Cause::Defect(DefectCause::Panic),
+                        );
                         continue;
                     }
                     Ok(Err(ExtractError::InvalidUtf8)) => {
-                        comment_tally.enumerated += 1;
-                        add_excluded(&mut comment_tally, ExcludeReason::BinaryOrTooLarge, 1);
+                        add_skipped_file(&mut skipped_files, ExcludeReason::BinaryOrTooLarge);
                         continue;
                     }
                     Ok(Err(ExtractError::TooDeep { .. })) => {
-                        comment_tally.enumerated += 1;
-                        comment_tally.unbound += 1;
-                        if let Some(first_rule) = rules.first() {
-                            cases.push(CaseReport {
-                                premise_digest: Digest256::from_parts(
-                                    "cerno.toodeep.v1",
-                                    &[changed.path.as_str().as_bytes()],
-                                ),
-                                rule_id: first_rule.id.clone(),
-                                path: changed.path.clone(),
-                                owner_symbol: None,
-                                start_line: 1,
-                                end_line: 1,
-                                outcome: UnitOutcome::Indeterminate {
-                                    cause: Cause::Unjudgeable(UnjudgeableReason::TooDeep),
-                                    severity: first_rule.severity,
-                                },
-                                risk_features: Vec::new(),
-                                remediation_hint: first_rule.remediation_hint,
-                            });
-                        }
+                        push_indeterminate_case(
+                            &mut cases,
+                            &mut expected_cases,
+                            first_rule,
+                            "cerno.toodeep.v1",
+                            &changed.path,
+                            (1, 1),
+                            Cause::Unjudgeable(UnjudgeableReason::TooDeep),
+                        );
                         continue;
                     }
                     Ok(Err(ExtractError::ParseFailed | ExtractError::GrammarUnavailable(_))) => {
-                        comment_tally.enumerated += 1;
-                        comment_tally.unbound += 1;
-                        if let Some(first_rule) = rules.first() {
-                            cases.push(CaseReport {
-                                premise_digest: Digest256::from_parts(
-                                    "cerno.unparseable.v1",
-                                    &[changed.path.as_str().as_bytes()],
-                                ),
-                                rule_id: first_rule.id.clone(),
-                                path: changed.path.clone(),
-                                owner_symbol: None,
-                                start_line: 1,
-                                end_line: 1,
-                                outcome: UnitOutcome::Indeterminate {
-                                    cause: Cause::Unjudgeable(UnjudgeableReason::Unparseable),
-                                    severity: first_rule.severity,
-                                },
-                                risk_features: Vec::new(),
-                                remediation_hint: first_rule.remediation_hint,
-                            });
-                        }
+                        push_indeterminate_case(
+                            &mut cases,
+                            &mut expected_cases,
+                            first_rule,
+                            "cerno.unparseable.v1",
+                            &changed.path,
+                            (1, 1),
+                            Cause::Unjudgeable(UnjudgeableReason::Unparseable),
+                        );
                         continue;
                     }
                     Ok(Ok(ext)) => ext,
@@ -402,7 +467,20 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                             extract_file(&path_b, before_bytes, lang)
                         })) {
                             Ok(Ok(ext)) => ext.subjects,
-                            _ => Vec::new(),
+                            Ok(Err(_)) => Vec::new(),
+                            Err(_) => {
+                                had_panic = true;
+                                push_indeterminate_case(
+                                    &mut cases,
+                                    &mut expected_cases,
+                                    first_rule,
+                                    "cerno.panic.before.v1",
+                                    &changed.path,
+                                    (1, 1),
+                                    Cause::Defect(DefectCause::Panic),
+                                );
+                                continue;
+                            }
                         }
                     }
                     None => Vec::new(),
@@ -422,28 +500,24 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                 comment_tally.unbound += after_ext.tally.unbound;
                 comment_tally.selected += u64::try_from(diff.selected.len()).unwrap_or(u64::MAX);
 
-                if let Some(first_rule) = rules.first() {
-                    for span in &after_ext.unparseable_spans {
-                        let line_bytes = span.start_line.to_le_bytes();
-                        cases.push(CaseReport {
-                            premise_digest: Digest256::from_parts(
-                                "cerno.unparseable.span.v1",
-                                &[changed.path.as_str().as_bytes(), &line_bytes],
-                            ),
-                            rule_id: first_rule.id.clone(),
-                            path: changed.path.clone(),
-                            owner_symbol: None,
-                            start_line: span.start_line,
-                            end_line: span.end_line,
-                            outcome: UnitOutcome::Indeterminate {
-                                cause: Cause::Unjudgeable(UnjudgeableReason::Unparseable),
-                                severity: first_rule.severity,
-                            },
-                            risk_features: Vec::new(),
-                            remediation_hint: first_rule.remediation_hint,
-                        });
-                    }
+                for span in &after_ext.unparseable_spans {
+                    push_indeterminate_case(
+                        &mut cases,
+                        &mut expected_cases,
+                        first_rule,
+                        "cerno.unparseable.span.v1",
+                        &changed.path,
+                        (span.start_line, span.end_line),
+                        Cause::Unjudgeable(UnjudgeableReason::Unparseable),
+                    );
                 }
+
+                // Derive CaseTally denominator independently from `selected * rules` so any
+                // dropped case during evaluation breaks `CaseTally::verify_identity()` (Exit 4).
+                let planned_selected_cases = u64::try_from(diff.selected.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::try_from(rules.len()).unwrap_or(u64::MAX));
+                expected_cases = expected_cases.saturating_add(planned_selected_cases);
 
                 let path_denied = is_denied_secret_path(changed.path.as_str());
 
@@ -454,6 +528,12 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                         &subject.normalized_comment,
                         &subject.normalized_anchor,
                     );
+                    // Suppress symbol names on secret-bearing or denied paths so stdout never leaks secrets.
+                    let safe_owner_symbol = if path_denied || secret_suspected {
+                        None
+                    } else {
+                        subject.owner_symbol.clone()
+                    };
 
                     for rule in &rules {
                         let premise_digest = compute_premise_digest(
@@ -469,7 +549,7 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                                 premise_digest,
                                 rule_id: rule.id.clone(),
                                 path: subject.path.clone(),
-                                owner_symbol: subject.owner_symbol.clone(),
+                                owner_symbol: safe_owner_symbol.clone(),
                                 start_line: subject.comment_span.start_line,
                                 end_line: subject.comment_span.end_line,
                                 outcome: UnitOutcome::Resolved {
@@ -519,7 +599,7 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                             premise_digest,
                             rule_id: rule.id.clone(),
                             path: subject.path.clone(),
-                            owner_symbol: subject.owner_symbol.clone(),
+                            owner_symbol: safe_owner_symbol.clone(),
                             start_line: subject.comment_span.start_line,
                             end_line: subject.comment_span.end_line,
                             outcome: UnitOutcome::Indeterminate {
@@ -535,7 +615,7 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
         }
     }
 
-    let mut case_tally = CaseTally::new(u64::try_from(cases.len()).unwrap_or(u64::MAX));
+    let mut case_tally = CaseTally::new(expected_cases);
     for c in &cases {
         case_tally.record(c.outcome);
     }
@@ -564,6 +644,7 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
         schema: "cerno.check.v1",
         complete: case_tally.transient == 0 && case_tally.defect == 0,
         exit_code: status.code(),
+        skipped_files,
         comment_tally,
         case_tally,
         blind_packets_count: blind_packets.len(),

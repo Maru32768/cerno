@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use cerno_kernel::gate::ResolutionKind;
 use cerno_kernel::primitives::{Digest256, RepoRelPath, RuleId};
 use cerno_kernel::review::ResolutionRecord;
 use thiserror::Error;
@@ -14,10 +15,12 @@ pub enum LedgerError {
     ConflictingResolution { line: usize },
 }
 
-/// Read-only index of `.cerno/resolutions.jsonl` keyed by `(premise_digest, rule_id)`.
+/// Read-only index of `.cerno/resolutions.jsonl`.
+/// Enforces conflict detection across `(premise_digest, rule_id)` while preserving per-path
+/// resolution entries so identical snippets in distinct files resolve deterministically.
 #[derive(Clone, Debug, Default)]
 pub struct ResolutionLedger {
-    entries: BTreeMap<(Digest256, RuleId), ResolutionRecord>,
+    entries: BTreeMap<(Digest256, RuleId, RepoRelPath), ResolutionRecord>,
 }
 
 impl ResolutionLedger {
@@ -32,7 +35,10 @@ impl ResolutionLedger {
             return Ok(Self::empty());
         };
         let text = std::str::from_utf8(raw).map_err(|_| LedgerError::InvalidUtf8)?;
-        let mut entries: BTreeMap<(Digest256, RuleId), ResolutionRecord> = BTreeMap::new();
+        let mut kind_by_premise_rule: BTreeMap<(Digest256, RuleId), ResolutionKind> =
+            BTreeMap::new();
+        let mut entries: BTreeMap<(Digest256, RuleId, RepoRelPath), ResolutionRecord> =
+            BTreeMap::new();
 
         for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
@@ -42,15 +48,17 @@ impl ResolutionLedger {
             let line_no = idx + 1;
             let rec: ResolutionRecord = serde_json::from_str(trimmed)
                 .map_err(|_| LedgerError::InvalidRecord { line: line_no })?;
-            let key = (rec.premise_digest, rec.rule_id.clone());
-            if let Some(existing) = entries.get(&key) {
-                if existing.kind != rec.kind {
+            let conflict_key = (rec.premise_digest, rec.rule_id.clone());
+            if let Some(&existing_kind) = kind_by_premise_rule.get(&conflict_key) {
+                if existing_kind != rec.kind {
                     return Err(LedgerError::ConflictingResolution { line: line_no });
                 }
-                // Identical outcome rows are deduplicated idempotently.
-                continue;
+            } else {
+                kind_by_premise_rule.insert(conflict_key, rec.kind);
             }
-            entries.insert(key, rec);
+
+            let entry_key = (rec.premise_digest, rec.rule_id.clone(), rec.path.clone());
+            entries.entry(entry_key).or_insert(rec);
         }
 
         Ok(Self { entries })
@@ -62,8 +70,10 @@ impl ResolutionLedger {
         rule_id: &RuleId,
         path: &RepoRelPath,
     ) -> Option<&ResolutionRecord> {
-        let rec = self.entries.get(&(premise_digest, rule_id.clone()))?;
-        if rec.path == *path && rec.matches_premise(premise_digest) {
+        let rec = self
+            .entries
+            .get(&(premise_digest, rule_id.clone(), path.clone()))?;
+        if rec.matches_premise(premise_digest) {
             Some(rec)
         } else {
             None
@@ -82,19 +92,18 @@ impl ResolutionLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cerno_kernel::gate::ResolutionKind;
     use cerno_kernel::review::ReviewerRole;
 
-    fn sample_line(kind: ResolutionKind, reviewer: ReviewerRole) -> String {
+    fn sample_line_for_path(path: &str, kind: ResolutionKind, reviewer: ReviewerRole) -> String {
         let digest = Digest256::from_parts("test.premise", &[b"hello"]);
         let rec = ResolutionRecord::try_new(
             digest,
             RuleId::try_new("comment/contradicts-code").unwrap(),
-            RepoRelPath::try_new("src/lib.rs").unwrap(),
+            RepoRelPath::try_new(path).unwrap(),
             kind,
             reviewer,
             "Verified directly against code.".into(),
-            vec!["src/lib.rs:10".into()],
+            vec![format!("{path}:10")],
         )
         .unwrap();
         serde_json::to_string(&rec).unwrap()
@@ -102,16 +111,49 @@ mod tests {
 
     #[test]
     fn deduplicates_identical_resolution_rows_idempotently() {
-        let line = sample_line(ResolutionKind::Dismissed, ReviewerRole::IndependentAgent);
+        let line = sample_line_for_path(
+            "src/lib.rs",
+            ResolutionKind::Dismissed,
+            ReviewerRole::IndependentAgent,
+        );
         let body = format!("{line}\n\n{line}\n");
         let ledger = ResolutionLedger::parse(Some(body.as_bytes())).unwrap();
         assert_eq!(ledger.len(), 1);
     }
 
     #[test]
+    fn preserves_distinct_paths_sharing_premise_digest_regardless_of_row_order() {
+        let a = sample_line_for_path(
+            "src/a.rs",
+            ResolutionKind::Dismissed,
+            ReviewerRole::IndependentAgent,
+        );
+        let b = sample_line_for_path(
+            "src/b.rs",
+            ResolutionKind::Dismissed,
+            ReviewerRole::IndependentAgent,
+        );
+        let digest = Digest256::from_parts("test.premise", &[b"hello"]);
+        let rule = RuleId::try_new("comment/contradicts-code").unwrap();
+        let path_a = RepoRelPath::try_new("src/a.rs").unwrap();
+        let path_b = RepoRelPath::try_new("src/b.rs").unwrap();
+
+        for body in [format!("{a}\n{b}\n"), format!("{b}\n{a}\n")] {
+            let ledger = ResolutionLedger::parse(Some(body.as_bytes())).unwrap();
+            assert_eq!(ledger.len(), 2);
+            assert!(ledger.lookup(digest, &rule, &path_a).is_some());
+            assert!(ledger.lookup(digest, &rule, &path_b).is_some());
+        }
+    }
+
+    #[test]
     fn rejects_conflicting_resolutions_for_same_premise_and_rule() {
-        let a = sample_line(ResolutionKind::Dismissed, ReviewerRole::IndependentAgent);
-        let b = sample_line(ResolutionKind::Confirmed, ReviewerRole::Human);
+        let a = sample_line_for_path(
+            "src/a.rs",
+            ResolutionKind::Dismissed,
+            ReviewerRole::IndependentAgent,
+        );
+        let b = sample_line_for_path("src/b.rs", ResolutionKind::Confirmed, ReviewerRole::Human);
         let body = format!("{a}\n{b}\n");
         let err = ResolutionLedger::parse(Some(body.as_bytes())).unwrap_err();
         assert!(matches!(

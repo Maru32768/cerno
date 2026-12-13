@@ -312,12 +312,11 @@ impl RepoRelPath {
         if s.is_empty() {
             return Err(PathError::Empty);
         }
-        if s.starts_with('/')
-            || s.ends_with('/')
-            || s.contains('\\')
-            || s.contains('\0')
-            || s.contains(':')
-        {
+        if s.starts_with('/') || s.ends_with('/') || s.contains('\\') || s.contains('\0') {
+            return Err(PathError::InvalidPath);
+        }
+        // Reject Windows drive-letter prefixes (e.g. `C:/foo`) while allowing Unix filenames containing `:`.
+        if matches!(s.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', ..]) {
             return Err(PathError::InvalidPath);
         }
         for seg in s.split('/') {
@@ -498,6 +497,14 @@ mod tests {
         assert!(Score::parse_decimal_text("1.0000001").is_err());
         assert!(Score::parse_decimal_text("NaN").is_err());
         assert!(Score::parse_decimal_text("inf").is_err());
+    }
+
+    #[test]
+    fn repo_rel_path_allows_unix_colon_but_rejects_drive_prefix() {
+        assert!(RepoRelPath::try_new("src/a:b.ts").is_ok());
+        assert!(RepoRelPath::try_new("C:/src/lib.rs").is_err());
+        assert!(RepoRelPath::try_new("c:foo.rs").is_err());
+        assert!(RepoRelPath::try_new("../escape.rs").is_err());
     }
 
     #[test]

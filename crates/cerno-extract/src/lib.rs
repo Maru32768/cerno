@@ -344,6 +344,52 @@ pub fn tail() -> i32 { 1 }
     }
 
     #[test]
+    fn line_one_rust_inner_doc_attribute_is_not_excluded_as_shebang() {
+        let before_src = "#![doc = \"Old crate doc\"]\npub fn keep() {}\n";
+        let after_src = "#![doc = \"New crate doc\"]\npub fn keep() {}\n";
+        let path = RepoRelPath::try_new("src/lib.rs").unwrap();
+
+        let before = extract_file(&path, before_src.as_bytes(), Language::Rust).unwrap();
+        let after = extract_file(&path, after_src.as_bytes(), Language::Rust).unwrap();
+        assert_eq!(before.tally.verify_identity(), Ok(()));
+        assert_eq!(after.tally.verify_identity(), Ok(()));
+        assert_eq!(after.tally.excluded.get(&ExcludeReason::Directive), None);
+        assert_eq!(after.subjects.len(), 1);
+
+        let diff = select_changed_subjects(&before.subjects, &after.subjects);
+        assert_eq!(diff.selected.len(), 1);
+    }
+
+    #[test]
+    fn deleting_intervening_or_preceding_attribute_invalidates_unchanged_and_digest() {
+        let before_intervening = "/// Packed layout.\n#[repr(packed)]\npub struct S(u8, u32);\n";
+        let after_intervening = "/// Packed layout.\npub struct S(u8, u32);\n";
+        let path = RepoRelPath::try_new("src/layout.rs").unwrap();
+
+        let b1 = extract_file(&path, before_intervening.as_bytes(), Language::Rust).unwrap();
+        let a1 = extract_file(&path, after_intervening.as_bytes(), Language::Rust).unwrap();
+        assert!(b1.subjects[0].normalized_anchor.contains("#[repr(packed)]"));
+        assert_ne!(
+            b1.subjects[0].content_digest(),
+            a1.subjects[0].content_digest()
+        );
+        let diff1 = select_changed_subjects(&b1.subjects, &a1.subjects);
+        assert_eq!(diff1.selected.len(), 1);
+        assert_eq!(diff1.unchanged.len(), 0);
+
+        let before_above = "#[repr(packed)]\n/// Packed layout.\npub struct T(u8, u32);\n";
+        let after_above = "/// Packed layout.\npub struct T(u8, u32);\n";
+        let b2 = extract_file(&path, before_above.as_bytes(), Language::Rust).unwrap();
+        let a2 = extract_file(&path, after_above.as_bytes(), Language::Rust).unwrap();
+        assert_ne!(
+            b2.subjects[0].content_digest(),
+            a2.subjects[0].content_digest()
+        );
+        let diff2 = select_changed_subjects(&b2.subjects, &a2.subjects);
+        assert_eq!(diff2.selected.len(), 1);
+    }
+
+    #[test]
     fn deeply_nested_input_returns_too_deep_without_stack_overflow() {
         let mut src = String::from("fn f() { ");
         for _ in 0..300 {

@@ -3,10 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cerno_kernel::primitives::RepoRelPath;
-use gix::bstr::ByteSlice;
 use gix::index::entry::{Mode as IndexMode, Stage};
 use gix::objs::tree::EntryKind;
-use gix::status::UntrackedFiles;
 use gix::status::index_worktree::Item as WorktreeItem;
 use thiserror::Error;
 
@@ -23,6 +21,8 @@ pub enum GitError {
     InvalidRevision,
     #[error("unmerged conflict stage detected in Git index")]
     MergeConflict,
+    #[error("changed Git path is not a valid UTF-8 repository-relative path")]
+    InvalidPath,
     #[error("failed to inspect Git repository state")]
     RepositoryReadFailed,
     #[error("repository has no working tree")]
@@ -59,12 +59,17 @@ struct TreeEntryInfo {
     is_submodule: bool,
 }
 
+fn parse_changed_repo_path(raw: &[u8]) -> Result<RepoRelPath, GitError> {
+    let s = std::str::from_utf8(raw).map_err(|_| GitError::InvalidPath)?;
+    RepoRelPath::try_new(s).map_err(|_| GitError::InvalidPath)
+}
+
 fn collect_tree_entries(
     repo: &gix::Repository,
     tree_id: gix::ObjectId,
-) -> Result<BTreeMap<String, TreeEntryInfo>, GitError> {
+) -> Result<BTreeMap<Vec<u8>, TreeEntryInfo>, GitError> {
     let mut out = BTreeMap::new();
-    let mut stack: Vec<(String, gix::ObjectId)> = vec![(String::new(), tree_id)];
+    let mut stack: Vec<(Vec<u8>, gix::ObjectId)> = vec![(Vec::new(), tree_id)];
 
     while let Some((prefix, current_id)) = stack.pop() {
         let obj = repo
@@ -75,12 +80,13 @@ fn collect_tree_entries(
             .map_err(|_| GitError::RepositoryReadFailed)?;
         for entry_res in tree.iter() {
             let entry = entry_res.map_err(|_| GitError::RepositoryReadFailed)?;
-            let name = entry.filename().to_str_lossy();
-            let rel = if prefix.is_empty() {
-                name.into_owned()
-            } else {
-                format!("{prefix}/{name}")
-            };
+            let name: &[u8] = entry.filename().as_ref();
+            let mut rel = Vec::with_capacity(prefix.len() + 1 + name.len());
+            if !prefix.is_empty() {
+                rel.extend_from_slice(&prefix);
+                rel.push(b'/');
+            }
+            rel.extend_from_slice(name);
             match entry.mode().kind() {
                 EntryKind::Tree => {
                     stack.push((rel, entry.object_id()));
@@ -174,7 +180,7 @@ fn read_raw_blob_for_ledger(
 
 fn load_index_entries(
     repo: &gix::Repository,
-) -> Result<BTreeMap<String, (gix::ObjectId, IndexMode)>, GitError> {
+) -> Result<BTreeMap<Vec<u8>, (gix::ObjectId, IndexMode)>, GitError> {
     let index = repo
         .index_or_empty()
         .map_err(|_| GitError::RepositoryReadFailed)?;
@@ -183,15 +189,14 @@ fn load_index_entries(
         if entry.stage() != Stage::Unconflicted {
             return Err(GitError::MergeConflict);
         }
-        let path_bytes = entry.path(&index);
-        let rel = path_bytes.to_str_lossy().into_owned();
-        map.insert(rel, (entry.id, entry.mode));
+        let path_bytes: &[u8] = entry.path(&index).as_ref();
+        map.insert(path_bytes.to_vec(), (entry.id, entry.mode));
     }
     Ok(map)
 }
 
 /// Collects staged changes (`HEAD` tree vs Git index) strictly from Git index blob objects.
-/// Never reads working tree source files, preventing partial-staging drift (`jev-lint` L6).
+/// Never reads working tree source files, preventing partial-staging drift.
 pub fn collect_staged(cwd: &Path) -> Result<GitSnapshot, GitError> {
     let repo = gix::discover(cwd).map_err(|_| GitError::NotAGitRepository)?;
     let repo_root = repo
@@ -199,14 +204,20 @@ pub fn collect_staged(cwd: &Path) -> Result<GitSnapshot, GitError> {
         .ok_or(GitError::BareRepository)?
         .to_path_buf();
 
-    let before_map = match repo.head_tree_id() {
-        Ok(tree_id) => collect_tree_entries(&repo, tree_id.detach())?,
-        Err(_) => BTreeMap::new(),
+    let head = repo.head().map_err(|_| GitError::RepositoryReadFailed)?;
+    let before_map = if head.is_unborn() {
+        BTreeMap::new()
+    } else {
+        let tree_id = repo
+            .head_tree_id()
+            .map_err(|_| GitError::RepositoryReadFailed)?;
+        collect_tree_entries(&repo, tree_id.detach())?
     };
 
     let after_map = load_index_entries(&repo)?;
 
-    let resolutions_bytes = if let Some((oid, mode)) = after_map.get(RESOLUTIONS_REL_PATH)
+    let resolutions_bytes = if let Some((oid, mode)) =
+        after_map.get(RESOLUTIONS_REL_PATH.as_bytes())
         && matches!(*mode, IndexMode::FILE | IndexMode::FILE_EXECUTABLE)
     {
         Some(read_raw_blob_for_ledger(&repo, *oid)?)
@@ -215,18 +226,16 @@ pub fn collect_staged(cwd: &Path) -> Result<GitSnapshot, GitError> {
     };
 
     let mut changed_files = Vec::new();
-    for (rel, (after_oid, after_mode)) in &after_map {
+    for (raw_rel, (after_oid, after_mode)) in &after_map {
         if *after_mode == IndexMode::SYMLINK {
             continue;
         }
-        let Ok(repo_rel) = RepoRelPath::try_new(rel) else {
-            continue;
-        };
-
-        let before_entry = before_map.get(rel);
+        let before_entry = before_map.get(raw_rel);
         if before_entry.is_some_and(|b| b.id == *after_oid) {
             continue;
         }
+
+        let repo_rel = parse_changed_repo_path(raw_rel)?;
 
         if *after_mode == IndexMode::COMMIT {
             changed_files.push(ChangedFile {
@@ -271,7 +280,7 @@ pub fn collect_staged(cwd: &Path) -> Result<GitSnapshot, GitError> {
 }
 
 /// Collects changes between `<rev>` tree and the current working tree, including non-ignored
-/// untracked files so coverage matches `jigu`'s `worktreeTreeHash` scope.
+/// untracked files regardless of `status.showUntrackedFiles`, matching `jigu`'s worktree scope.
 pub fn collect_base(cwd: &Path, rev: &str) -> Result<GitSnapshot, GitError> {
     let repo = gix::discover(cwd).map_err(|_| GitError::NotAGitRepository)?;
     let repo_root = repo
@@ -292,13 +301,21 @@ pub fn collect_base(cwd: &Path, rev: &str) -> Result<GitSnapshot, GitError> {
 
     let index_map = load_index_entries(&repo)?;
 
-    let mut worktree_dirty: BTreeSet<String> = BTreeSet::new();
-    let mut untracked_files: BTreeSet<String> = BTreeSet::new();
+    let mut worktree_dirty: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut untracked_files: BTreeSet<Vec<u8>> = BTreeSet::new();
 
+    // Explicitly install dirwalk options because `repo.status()` disables dirwalk entirely
+    // when `status.showUntrackedFiles=no`, causing `.untracked_files(...)` alone to be a no-op.
+    let dirwalk_opts = repo
+        .dirwalk_options()
+        .map_err(|_| GitError::RepositoryReadFailed)?
+        .emit_untracked(gix::dir::walk::EmissionMode::Matching);
     let status_platform = repo
         .status(gix::progress::Discard)
         .map_err(|_| GitError::RepositoryReadFailed)?
-        .untracked_files(UntrackedFiles::Files);
+        .index_worktree_options_mut(|opts| {
+            opts.dirwalk_options = Some(dirwalk_opts);
+        });
 
     let iter = status_platform
         .into_index_worktree_iter(Vec::new())
@@ -308,18 +325,21 @@ pub fn collect_base(cwd: &Path, rev: &str) -> Result<GitSnapshot, GitError> {
         let item = item_res.map_err(|_| GitError::RepositoryReadFailed)?;
         match item {
             WorktreeItem::Modification { rela_path, .. } => {
-                worktree_dirty.insert(rela_path.to_str_lossy().into_owned());
+                let bytes: &[u8] = rela_path.as_ref();
+                worktree_dirty.insert(bytes.to_vec());
             }
             WorktreeItem::DirectoryContents { entry, .. } => {
                 if matches!(entry.status, gix::dir::entry::Status::Untracked)
                     && matches!(entry.disk_kind, Some(gix::dir::entry::Kind::File))
                 {
-                    untracked_files.insert(entry.rela_path.to_str_lossy().into_owned());
+                    let bytes: &[u8] = entry.rela_path.as_ref();
+                    untracked_files.insert(bytes.to_vec());
                 }
             }
             WorktreeItem::Rewrite { dirwalk_entry, .. } => {
                 if matches!(dirwalk_entry.disk_kind, Some(gix::dir::entry::Kind::File)) {
-                    untracked_files.insert(dirwalk_entry.rela_path.to_str_lossy().into_owned());
+                    let bytes: &[u8] = dirwalk_entry.rela_path.as_ref();
+                    untracked_files.insert(bytes.to_vec());
                 }
             }
         }
@@ -338,7 +358,7 @@ pub fn collect_base(cwd: &Path, rev: &str) -> Result<GitSnapshot, GitError> {
         Err(_) => return Err(GitError::RepositoryReadFailed),
     };
 
-    let mut all_paths: BTreeSet<String> = BTreeSet::new();
+    let mut all_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
     for k in index_map.keys() {
         all_paths.insert(k.clone());
     }
@@ -347,21 +367,19 @@ pub fn collect_base(cwd: &Path, rev: &str) -> Result<GitSnapshot, GitError> {
     }
 
     let mut changed_files = Vec::new();
-    for rel in all_paths {
-        let Ok(repo_rel) = RepoRelPath::try_new(&rel) else {
-            continue;
-        };
-
-        let is_untracked = untracked_files.contains(&rel);
-        let index_entry = index_map.get(&rel);
-        let before_entry = before_map.get(&rel);
+    for raw_rel in all_paths {
+        let is_untracked = untracked_files.contains(&raw_rel);
+        let index_entry = index_map.get(&raw_rel);
+        let before_entry = before_map.get(&raw_rel);
 
         if let Some((_, mode)) = index_entry {
             if *mode == IndexMode::SYMLINK {
                 continue;
             }
             if *mode == IndexMode::COMMIT {
-                if before_entry.is_none_or(|b| !b.is_submodule) || worktree_dirty.contains(&rel) {
+                if before_entry.is_none_or(|b| !b.is_submodule) || worktree_dirty.contains(&raw_rel)
+                {
+                    let repo_rel = parse_changed_repo_path(&raw_rel)?;
                     changed_files.push(ChangedFile {
                         path: repo_rel,
                         payload: ChangedFilePayload::Submodule,
@@ -373,14 +391,15 @@ pub fn collect_base(cwd: &Path, rev: &str) -> Result<GitSnapshot, GitError> {
 
         // Fast skip: tracked file unchanged between `<rev>`, index, and working tree.
         if !is_untracked
-            && !worktree_dirty.contains(&rel)
+            && !worktree_dirty.contains(&raw_rel)
             && let (Some((idx_oid, _)), Some(b)) = (index_entry, before_entry)
             && *idx_oid == b.id
         {
             continue;
         }
 
-        let full_path = repo_root.join(&rel);
+        let repo_rel = parse_changed_repo_path(&raw_rel)?;
+        let full_path = repo_root.join(repo_rel.as_str());
         let after_bytes = match read_worktree_file_capped(&full_path)? {
             WorktreeRead::Skip => continue,
             WorktreeRead::BinaryOrTooLarge => {
