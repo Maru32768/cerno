@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cerno_extract::TextSpan;
 use cerno_kernel::diag::DiagCode;
 use cerno_kernel::exit::UnjudgeablePolicy;
 use cerno_kernel::gate::{Basis, Cause, Judgment, ResolutionKind, Severity, UnitOutcome};
-use cerno_kernel::primitives::normalize_newlines_lf;
+use cerno_kernel::primitives::{Digest256, normalize_newlines_lf};
 use serde::Serialize;
 
 use crate::check::{CaseReport, CheckReport};
@@ -12,6 +12,23 @@ use crate::rules::RuleSpec;
 
 pub const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 pub const SARIF_VERSION: &str = "2.1.0";
+
+/// Percent-encodes a repository-relative `/`-separated path into a valid RFC 3986 relative URI
+/// for SARIF `artifactLocation.uri` (preserving path separators and unreserved characters).
+pub fn encode_sarif_artifact_uri(repo_rel: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(repo_rel.len());
+    for &b in repo_rel.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[usize::from(b >> 4)] as char);
+            out.push(HEX[usize::from(b & 0x0f)] as char);
+        }
+    }
+    out
+}
 
 /// Strips ASCII control characters from untrusted strings before emitting into human/SARIF text
 /// to prevent terminal escape or markup injection (`S19`).
@@ -77,11 +94,30 @@ pub fn compute_changed_after_lines(before: Option<&[u8]>, after: &[u8]) -> BTree
         return changed;
     }
 
-    // If the changed middle window is very large, mark the whole window conservatively to stay O(N).
+    // For very large changed windows, avoid O(m*n) memory by pairing identical lines via
+    // deterministic multiset counts so untouched comments outside edits are not falsely marked changed.
     if b_mid.len().saturating_mul(a_mid.len()) > 200_000 {
-        for offset in 0..a_mid.len() {
+        let mut before_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for &line in b_mid {
+            *before_counts.entry(line).or_insert(0) += 1;
+        }
+        for (offset, &line) in a_mid.iter().enumerate() {
+            if let Some(cnt) = before_counts.get_mut(line)
+                && *cnt > 0
+            {
+                *cnt -= 1;
+                continue;
+            }
             let line_no = u32::try_from(prefix + offset + 1).unwrap_or(u32::MAX);
             changed.insert(line_no);
+        }
+        if changed.is_empty() && !b_mid.is_empty() {
+            let near = if prefix > 0 {
+                prefix
+            } else {
+                1
+            };
+            changed.insert(u32::try_from(near.min(after_count)).unwrap_or(u32::MAX));
         }
         return changed;
     }
@@ -127,8 +163,8 @@ pub fn compute_changed_after_lines(before: Option<&[u8]>, after: &[u8]) -> BTree
 /// Chooses the SARIF primary location span for a subject:
 /// - If any line of the comment itself changed, returns `None` (comment span is already primary).
 /// - If the comment is unchanged but its associated code anchor has diff-touched lines (L2 stale
-///   comment case), returns `Some((first_changed, last_changed))` so GitHub Code Scanning attaches
-///   the PR annotation to the changed code line while placing the comment in `relatedLocations`.
+///   comment case), returns `Some((run_start, run_end))` covering the first contiguous run of
+///   changed lines inside the anchor so distant edits never include unchanged lines in the region.
 pub fn select_pr_primary_span(
     comment_span: TextSpan,
     anchor_span: Option<TextSpan>,
@@ -143,9 +179,16 @@ pub fn select_pr_primary_span(
     }
     let anchor = anchor_span?;
     let mut touched = changed_lines.range(anchor.start_line..=anchor.end_line);
-    let first = *touched.next()?;
-    let last = touched.next_back().copied().unwrap_or(first);
-    Some((first, last))
+    let run_start = *touched.next()?;
+    let mut run_end = run_start;
+    for &line in touched {
+        if line == run_end.saturating_add(1) {
+            run_end = line;
+        } else {
+            break;
+        }
+    }
+    Some((run_start, run_end))
 }
 
 #[derive(Serialize)]
@@ -394,6 +437,7 @@ fn case_to_sarif_result(
         | UnitOutcome::Indeterminate { .. } => return None,
     };
 
+    let encoded_uri = encode_sarif_artifact_uri(case.path.as_str());
     let (primary_start, primary_end, related_locations) = if let Some((ds, de)) =
         case.primary_diff_span
         && (ds, de) != (case.start_line, case.end_line)
@@ -402,7 +446,7 @@ fn case_to_sarif_result(
             id: 1,
             physical_location: SarifPhysicalLocation {
                 artifact_location: SarifArtifactLocation {
-                    uri: case.path.as_str().to_string(),
+                    uri: encoded_uri.clone(),
                 },
                 region: SarifRegion {
                     start_line: case.start_line.max(1),
@@ -437,6 +481,17 @@ fn case_to_sarif_result(
     };
 
     let digest_hex = case.premise_digest.to_hex();
+    // Scope SARIF partialFingerprint by (rule_id, path, premise_digest) so identical snippets
+    // in distinct files receive distinct GitHub Code Scanning fingerprints (D-27).
+    let sarif_fp = Digest256::from_parts(
+        "cerno.sarif_fp.v1",
+        &[
+            case.rule_id.as_str().as_bytes(),
+            case.path.as_str().as_bytes(),
+            case.premise_digest.as_bytes(),
+        ],
+    )
+    .to_hex();
 
     Some(SarifResult {
         rule_id: case.rule_id.as_str().to_string(),
@@ -444,9 +499,7 @@ fn case_to_sarif_result(
         message: SarifMessage { text: message_text },
         locations: vec![SarifLocation {
             physical_location: SarifPhysicalLocation {
-                artifact_location: SarifArtifactLocation {
-                    uri: case.path.as_str().to_string(),
-                },
+                artifact_location: SarifArtifactLocation { uri: encoded_uri },
                 region: SarifRegion {
                     start_line: primary_start,
                     end_line: primary_end,
@@ -455,7 +508,7 @@ fn case_to_sarif_result(
         }],
         related_locations,
         partial_fingerprints: SarifPartialFingerprints {
-            cerno_subject_v1: digest_hex.clone(),
+            cerno_subject_v1: sarif_fp,
         },
         properties: SarifResultProperties {
             cerno_outcome,
@@ -577,5 +630,46 @@ mod tests {
     fn sanitize_untrusted_text_strips_ansi_and_control_chars() {
         let hostile = "foo\x1b[31mbar\r\nbaz\x07";
         assert_eq!(sanitize_untrusted_text(hostile), "foo[31mbarbaz");
+    }
+
+    #[test]
+    fn distant_edits_and_large_diffs_keep_contiguous_primary_span_and_untouched_comments() {
+        let changed: BTreeSet<u32> = [4, 5, 40].into_iter().collect();
+        let comment_span = TextSpan {
+            start_byte: 0,
+            end_byte: 10,
+            start_line: 1,
+            end_line: 1,
+        };
+        let anchor_span = TextSpan {
+            start_byte: 11,
+            end_byte: 500,
+            start_line: 2,
+            end_line: 45,
+        };
+        assert_eq!(
+            select_pr_primary_span(comment_span, Some(anchor_span), &changed),
+            Some((4, 5))
+        );
+
+        let mut before_lines = vec!["/// Unchanged doc.".to_string()];
+        let mut after_lines = vec!["/// Unchanged doc.".to_string()];
+        for i in 0..500u32 {
+            before_lines.push(format!("let b_{i} = {i};"));
+            after_lines.push(format!("let a_{i} = {i};"));
+        }
+        let b_str = before_lines.join("\n");
+        let a_str = after_lines.join("\n");
+        let large_changed = compute_changed_after_lines(Some(b_str.as_bytes()), a_str.as_bytes());
+        assert!(!large_changed.contains(&1));
+        assert!(large_changed.contains(&2));
+    }
+
+    #[test]
+    fn sarif_uri_percent_encodes_reserved_characters() {
+        assert_eq!(
+            encode_sarif_artifact_uri("src/my dir/file#1?v=2%a.rs"),
+            "src/my%20dir/file%231%3Fv%3D2%25a.rs"
+        );
     }
 }

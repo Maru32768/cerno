@@ -259,7 +259,7 @@ fn env_with_gemini_key() -> RuntimeEnv {
 
 fn gemini_two_rule_response(contradicts: &str, restates: &str) -> String {
     format!(
-        r#"{{"answers":{{"comment__contradicts-code":{{"type":"noul","noul":{contradicts}}},"comment__restates-code":{{"type":"noul","noul":{restates}}}}},"usage":{{"total_input_tokens":120}}}}"#
+        r#"{{"answers":{{"comment_scontradicts-code":{{"type":"noul","noul":{contradicts}}},"comment_srestates-code":{{"type":"noul","noul":{restates}}}}},"usage":{{"total_input_tokens":120}}}}"#
     )
 }
 
@@ -631,7 +631,7 @@ fn fault_injection_matrix_produces_zero_false_pass() {
         FaultCase {
             name: "200_corrupt_json_defect",
             status: "200 OK",
-            body: r#"{"answers": {"comment__contradicts-code": "#,
+            body: r#"{"answers": {"comment_scontradicts-code": "#,
             delay: Duration::ZERO,
             deadline_ms: 5_000,
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
@@ -642,7 +642,7 @@ fn fault_injection_matrix_produces_zero_false_pass() {
         FaultCase {
             name: "200_unknown_answer_type_defect",
             status: "200 OK",
-            body: r#"{"answers":{"comment__contradicts-code":{"type":"abstain","noul":0.05},"comment__restates-code":{"type":"noul","noul":0.05}},"usage":{"total_input_tokens":50}}"#,
+            body: r#"{"answers":{"comment_scontradicts-code":{"type":"abstain","noul":0.05},"comment_srestates-code":{"type":"noul","noul":0.05}},"usage":{"total_input_tokens":50}}"#,
             delay: Duration::ZERO,
             deadline_ms: 5_000,
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
@@ -653,7 +653,7 @@ fn fault_injection_matrix_produces_zero_false_pass() {
         FaultCase {
             name: "200_out_of_range_gemini_score_defect",
             status: "200 OK",
-            body: r#"{"answers":{"comment__contradicts-code":{"type":"noul","noul":1.0},"comment__restates-code":{"type":"noul","noul":0.05}},"usage":{"total_input_tokens":50}}"#,
+            body: r#"{"answers":{"comment_scontradicts-code":{"type":"noul","noul":1.0},"comment_srestates-code":{"type":"noul","noul":0.05}},"usage":{"total_input_tokens":50}}"#,
             delay: Duration::ZERO,
             deadline_ms: 5_000,
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
@@ -813,7 +813,7 @@ fn cli_rejects_in_repo_authority_and_supports_local_loopback_without_cloud_key()
     let server = ScriptedServer::start(|_, _| {
         (
             "200 OK".into(),
-            r#"{"model":"clef-flash-q4","answers":{"comment__contradicts-code":{"type":"noul","noul":0.05},"comment__restates-code":{"type":"noul","noul":0.08}},"usage":{"input_tokens":95}}"#.into(),
+            r#"{"model":"clef-flash-q4","answers":{"comment_scontradicts-code":{"type":"noul","noul":0.05},"comment_srestates-code":{"type":"noul","noul":0.08}},"usage":{"input_tokens":95}}"#.into(),
             Duration::ZERO,
         )
     });
@@ -1009,7 +1009,7 @@ fn truncated_body_slow_body_deadline_and_model_drift_produce_zero_false_pass() {
 
     // 1. Mid-stream truncated body (Content-Length 200, closes after partial JSON).
     let trunc_server = ScriptedServer::start_raw(|_, _, stream| {
-        let partial = r#"{"answers":{"comment__contradicts-code":{"type":"noul","noul":0.05}"#;
+        let partial = r#"{"answers":{"comment_scontradicts-code":{"type":"noul","noul":0.05}"#;
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{partial}"
         );
@@ -1079,7 +1079,7 @@ paid_tier_confirmed = true
     let drift_server = ScriptedServer::start(|_, _| {
         (
             "200 OK".into(),
-            r#"{"model":"jev-1.13.0-unexpected","answers":{"comment__contradicts-code":{"type":"noul","noul":0.05},"comment__restates-code":{"type":"noul","noul":0.05}},"usage":{"input_tokens":50}}"#.into(),
+            r#"{"model":"jev-1.13.0-unexpected","answers":{"comment_scontradicts-code":{"type":"noul","noul":0.05},"comment_srestates-code":{"type":"noul","noul":0.05}},"usage":{"input_tokens":50}}"#.into(),
             Duration::ZERO,
         )
     });

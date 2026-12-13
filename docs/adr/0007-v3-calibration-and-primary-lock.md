@@ -21,10 +21,10 @@ ADR-0006ではG0(`fit`749件)に基づき`gemini-decision-1`を暫定主系、`j
 
 | モデル | `wobble` | ルール | `pass_below` | `flag_at` | 0.99飽和汚染 | 実測FPR | 実測Recall | 昇格候補 |
 |---|---|---|---|---|---|---|---|---|
-| `gemini-decision-1` | `0 ppm` | `comment/contradicts-code` | `0.790846` | `0.837115` | `0.0%` | `1.0%` (1/100) | `92.5%` (37/40) | `Standard` |
-| `gemini-decision-1` | `0 ppm` | `comment/restates-code` | `0.558136` | `0.558136` | `0.0%` | `0.0%` (0/100) | `100.0%` (40/40) | `Standard` |
-| `jev-1.14.0` | `70,000 ppm` | `comment/contradicts-code` | `0.640` (実効`0.570`) | `0.640` (実効`0.710`) | `0.0%` | `0.0%` (0/100) | `100.0%` (40/40) | `Standard` |
-| `jev-1.14.0` | `70,000 ppm` | `comment/restates-code` | `0.640` (実効`0.570`) | `0.640` (実効`0.710`) | `0.0%` | `0.0%` (0/100) | `100.0%` (40/40) | `Standard` |
+| `gemini-decision-1` | `0 ppm` | `comment/contradicts-code` | `0.790846` | `0.837116` | `0.0%` | `0.0%` (0/100) | `92.5%` (37/40) | `Standard` |
+| `gemini-decision-1` | `0 ppm` | `comment/restates-code` | `0.558137` | `0.558137` | `0.0%` | `0.0%` (0/100) | `100.0%` (40/40) | `Standard` |
+| `jev-1.14.0` | `70,000 ppm` | `comment/contradicts-code` | `0.595` (実効`0.525`) | `0.595` (実効`0.665`) | `0.0%` | `0.0%` (0/100) | `100.0%` (40/40) | `Standard` |
+| `jev-1.14.0` | `70,000 ppm` | `comment/restates-code` | `0.620` (実効`0.550`) | `0.620` (実効`0.690`) | `0.0%` | `0.0%` (0/100) | `100.0%` (40/40) | `Standard` |
 
 - **主系最終確定**: G0(`fit`749件でのAUROC 0.9859 vs 0.9558、FPR$\le 1\%$揃い再現率83.3% vs 69.2%、McNemar $p=0.00049$、揺らぎ`0 ppm`)とV3独立較正(両ルールで目標FPR･高再現率を達成、0.99飽和汚染0%)を総合し、**`gemini-decision-1`を第一級主系、`jev-1.14.0`を対等副系として最終確定**する。
 - **既定重大度の維持(ADR-0005 §1)**: `cerno`ランタイムはV3較正バンド(`calibration.json`)を`(provider, model, rule_id, rule_digest)`完全一致で適用する一方、組み込みルールの出荷時既定重大度はV4凍結`test`検証の完了まで`Advisory`を維持する。`rule_digest`が一致しない未較正ルール･ローカルモデルは自動的に暫定バンド(`Advisory`)へフォールバックする。
@@ -32,12 +32,12 @@ ADR-0006ではG0(`fit`749件)に基づき`gemini-decision-1`を暫定主系、`j
 ### 3. Gemini Decisions APIのワイヤ質問ID制約の構造的封じ込め
 
 - 実API較正で、Gemini Decisions APIが`questions`マップのキーに対し`1-64 characters matching [A-Za-z0-9_-]+`を強制し、`/`を含む`RuleId`(`comment/contradicts-code`)をHTTP 400(`invalid_request`)で拒絶することが判明した。
-- 対策として、`RuleSpec`の内部ID(`comment/contradicts-code`)とワイヤ送信キー(`comment__contradicts-code`、64文字超は`q_<16hex>`)を通信境界で決定論的に往復変換し、さらに`validate_request_envelope`で送信前に`[A-Za-z0-9_-]{1,64}`を検査して不正キーの送信を構造的に不可能にする。
+- **単射ワイヤ質問ID変換**: 対策として、`RuleSpec`の内部ID(`comment/contradicts-code`)とワイヤ送信キー(`_`→`__`、`/`→`_s`の単射変換で`comment_scontradicts-code`、64文字超または非ASCII時は予約接頭辞`q_0<32hex>`)を通信境界で決定論的に往復変換し、さらに`validate_request_envelope`で送信前に`[A-Za-z0-9_-]{1,64}`を検査して不正キー送信および衝突を構造的に不可能にする。
 
 ### 4. T2網羅率100%ゲートと32件カナリア(`drift`)
 
-- `cerno-eval t2-gate`はコンパイル済みの`builtin_comment_rules()`から毎PRで`request_digest`を再計算し、`eval/calibration/v1/`の記録との網羅率100%(280/280)および`calibration.json`の`rule_digest`一致を強制する。プロンプトや抽出変更時に記録が古ければ即座に検出し、不要なPRでは完全オフラインで通過する。
-- `eval/canary/v1/`の32件カナリアベースラインに対し、`cerno-eval drift`でスコア変動(`max_abs_delta_ppm`)･境界反転(`boundary_flips`)･`reported_model`変更を検知する。
+- `cerno-eval t2-gate`は全ケースを`cerno-extract::extract_file`と`format_subject_state`に通して`context_digest`込みの`request_digest`を再計算し、`eval/calibration/v1/`の記録との網羅率100%(280/280、`Failed`件数0)および`calibration.json`の`rule_digest`一致を強制する。抽出器･アンカー･プロンプトの変更時に記録が古ければ即座に検出し、不要なPRでは完全オフラインで通過する。
+- `eval/canary/v1/`の32件カナリアベースラインに対し、`cerno-eval drift`でスコア変動(`max_abs_delta_ppm`)･境界反転(`boundary_flips`)･`reported_model`変更を検知する。`record-dataset`とライブ`drift`も`cerno`本体と同じリポジトリ外`authority.toml`による送信権限チェック(`resolve_user_trust`+`Authority::narrowed_by`)を必須とする。
 
 ## 結果と影響
 

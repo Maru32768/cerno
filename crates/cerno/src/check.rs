@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cerno_extract::{
@@ -29,7 +31,7 @@ use crate::git::{
 };
 use crate::ledger::ResolutionLedger;
 use crate::policy::RepoPolicy;
-use crate::rules::{RuleSpec, builtin_comment_rules};
+use crate::rules::{RuleSpec, builtin_comment_rules, format_subject_state};
 use crate::runner::{
     LiveExecutionParams, RunMetrics, RunnerError, RuntimeEnv, SubjectScoresResult, SubjectWorkItem,
     execute_live_batch,
@@ -312,6 +314,20 @@ fn paths_target_same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+static OUTPUT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn same_existing_inode(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    let _ = (a, b);
+    false
+}
+
 /// Prevents `--blind-packets` or `--output` from overwriting protected repository config/ledger files (ADR-0005 §3).
 fn targets_protected_repo_file(cwd: &Path, repo_root: &Path, target_path: &Path) -> bool {
     let resolved_target = resolve_path_for_comparison(cwd, target_path);
@@ -319,25 +335,55 @@ fn targets_protected_repo_file(cwd: &Path, repo_root: &Path, target_path: &Path)
     let resolved_policy = resolve_path_for_comparison(repo_root, Path::new(POLICY_REL_PATH));
     paths_target_same_file(&resolved_target, &resolved_ledger)
         || paths_target_same_file(&resolved_target, &resolved_policy)
+        || same_existing_inode(&resolved_target, &resolved_ledger)
+        || same_existing_inode(&resolved_target, &resolved_policy)
+}
+
+/// Atomically writes output via a sibling temporary file + `fs::rename`, rejecting symlink leaves
+/// and preventing hardlinked paths from mutating protected inodes in place.
+fn write_output_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), ()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || meta.file_type().is_dir())
+    {
+        return Err(());
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(pm) = fs::symlink_metadata(parent)
+        && pm.file_type().is_symlink()
+    {
+        return Err(());
+    }
+    fs::create_dir_all(parent).map_err(|_| ())?;
+    let seq = OUTPUT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".cerno-out.{}.{seq}.tmp", std::process::id()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|_| ())?;
+    if f.write_all(bytes).is_err() || f.sync_all().is_err() {
+        drop(f);
+        drop(fs::remove_file(&tmp_path));
+        return Err(());
+    }
+    drop(f);
+    if fs::rename(&tmp_path, path).is_err() {
+        drop(fs::remove_file(&tmp_path));
+        return Err(());
+    }
+    Ok(())
 }
 
 fn write_text_output_file(path: &Path, content: &str) -> Result<(), ()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|_| ())?;
-    }
-    fs::write(path, content.as_bytes()).map_err(|_| ())
+    write_output_bytes_atomically(path, content.as_bytes())
 }
 
 fn write_blind_packets_file(path: &Path, packets: &[ReviewPacket]) -> Result<(), ()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|_| ())?;
-    }
     let json = serde_json::to_string_pretty(packets).map_err(|_| ())?;
-    fs::write(path, json).map_err(|_| ())
+    write_output_bytes_atomically(path, json.as_bytes())
 }
 
 fn next_action_label(status: ExitStatus) -> &'static str {
@@ -440,6 +486,17 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
             diag: Some(DiagCode::ConfigInvalid),
             stdout: None,
         };
+    }
+    if let (Some(packet_path), Some(output_path)) = (&opts.blind_packets, &opts.output) {
+        let p1 = resolve_path_for_comparison(cwd, packet_path);
+        let p2 = resolve_path_for_comparison(cwd, output_path);
+        if paths_target_same_file(&p1, &p2) || same_existing_inode(&p1, &p2) {
+            return CheckExecution {
+                status: ExitStatus::UsageOrConfig,
+                diag: Some(DiagCode::ConfigInvalid),
+                stdout: None,
+            };
+        }
     }
 
     let ledger = match ResolutionLedger::parse(snapshot.resolutions_bytes.as_deref()) {
@@ -682,8 +739,15 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
                     if !seen_content_digests.insert(subject.content_digest()) {
                         duplicate_input_subjects += 1;
                     }
+                    // Check inherited `owner_symbol` too so a statement comment inside a secret-named
+                    // function cannot leak the enclosing function name to JSON/Human/SARIF/wire.
+                    let symbol_secret = subject
+                        .owner_symbol
+                        .as_deref()
+                        .is_some_and(contains_suspected_secret);
                     let secret_suspected = contains_suspected_secret(&subject.normalized_comment)
-                        || contains_suspected_secret(&subject.normalized_anchor);
+                        || contains_suspected_secret(&subject.normalized_anchor)
+                        || symbol_secret;
                     let risk_features = extract_risk_features(
                         &subject.normalized_comment,
                         &subject.normalized_anchor,
@@ -760,10 +824,8 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
                 let rule = &rules[rule_idx];
                 questions.insert(rule.id.as_str().to_string(), rule.format_instructions());
             }
-            let state_snippet = format!(
-                "{}\n{}",
-                p.subject.normalized_comment, p.subject.normalized_anchor
-            );
+            let state_snippet =
+                format_subject_state(&p.subject.normalized_comment, &p.subject.normalized_anchor);
             work_items.push(SubjectWorkItem {
                 subject_idx: idx,
                 state_snippet,

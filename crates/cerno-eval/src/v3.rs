@@ -11,14 +11,11 @@ use cerno::backend::BackendCallError;
 use cerno::backend::gemini::{GeminiDecisionAdapter, build_gemini_request_body};
 use cerno::backend::secret::Secret;
 use cerno::backend::systemone::{SystemOneAdapter, build_systemone_request_body};
-use cerno::rules::{RuleSpec, builtin_comment_rules};
+use cerno::rules::{RuleSpec, builtin_comment_rules, format_subject_state};
 use cerno_extract::{Language, extract_file};
-use cerno_kernel::authority::{
-    Authority, BudgetState, ModelGrant, ProviderKind, TrustBoundary, VerifiedRepoTrust,
-};
+use cerno_kernel::authority::{Authority, BudgetState, ModelGrant, ProviderKind};
 use cerno_kernel::gate::{
-    Cause, DefectCause, GateBand, Judgment, Severity, TransientCause, UnitOutcome,
-    UnjudgeableReason, evaluate_gate,
+    Cause, DefectCause, GateBand, Judgment, Severity, UnitOutcome, evaluate_gate,
 };
 use cerno_kernel::hygiene::{contains_suspected_secret, is_denied_secret_path};
 use cerno_kernel::primitives::{
@@ -64,6 +61,7 @@ pub struct AnchoringReport {
     pub typescript_total: u64,
     pub typescript_passed: u64,
     pub typescript_accuracy: f64,
+    pub unsupported_total: u64,
     pub failures: Vec<String>,
 }
 
@@ -102,9 +100,11 @@ pub struct T2CoverageReport {
     pub model: ModelPin,
     pub total_expected: u64,
     pub matched_digests: u64,
+    pub scored_digests: u64,
     pub coverage: f64,
     pub manifest_rule_digest_matches: bool,
     pub stale_cases: Vec<String>,
+    pub failed_cases: Vec<String>,
     pub per_rule_metrics: BTreeMap<String, ConfusionMetrics>,
 }
 
@@ -114,6 +114,8 @@ pub struct DriftReport {
     pub candidate_count: u64,
     pub matched: u64,
     pub missing_cases: Vec<String>,
+    pub extra_cases: Vec<String>,
+    pub request_mismatches: Vec<String>,
     pub model_drifted: bool,
     pub max_abs_delta_ppm: u32,
     pub p95_abs_delta_ppm: u32,
@@ -134,15 +136,18 @@ fn parse_lang(raw: &str) -> Option<Language> {
 }
 
 /// Evaluates 2-language (Rust + TS/TSX) comment-to-code anchoring accuracy against ground truth.
+/// Unsupported language tags count toward both `total` and `failed` so typos never inflate accuracy.
 pub fn evaluate_anchoring(cases: &[AnchoringCase]) -> AnchoringReport {
     let mut rust_total = 0u64;
     let mut rust_passed = 0u64;
     let mut ts_total = 0u64;
     let mut ts_passed = 0u64;
+    let mut unsupported_total = 0u64;
     let mut failures = Vec::new();
 
     for c in cases {
         let Some(lang) = parse_lang(&c.language) else {
+            unsupported_total += 1;
             failures.push(format!(
                 "{}: unsupported language {}",
                 c.case_id, c.language
@@ -208,7 +213,7 @@ pub fn evaluate_anchoring(cases: &[AnchoringCase]) -> AnchoringReport {
         }
     }
 
-    let total = rust_total + ts_total;
+    let total = rust_total + ts_total + unsupported_total;
     let passed = rust_passed + ts_passed;
     let failed = total.saturating_sub(passed);
     AnchoringReport {
@@ -234,8 +239,35 @@ pub fn evaluate_anchoring(cases: &[AnchoringCase]) -> AnchoringReport {
         } else {
             ts_passed as f64 / ts_total as f64
         },
+        unsupported_total,
         failures,
     }
+}
+
+/// Extracts the single live `CommentSubject` from a dataset case using `cerno-extract` and
+/// formats the canonical System 1 state payload via `format_subject_state`.
+/// Coupling both live recording and T2 digest computation through `extract_file` ensures any
+/// change to extraction, anchoring, context digest, or state assembly invalidates stale records.
+pub fn extract_case_live_state(case: &DatasetCase) -> Result<(String, Digest256), String> {
+    let lang = parse_lang(&case.language)
+        .ok_or_else(|| format!("{}: unsupported language {}", case.case_id, case.language))?;
+    let rel_path = RepoRelPath::try_new(case.path.as_str())
+        .map_err(|_| format!("{}: invalid path {}", case.case_id, case.path))?;
+    let ext = extract_file(&rel_path, case.state.as_bytes(), lang)
+        .map_err(|e| format!("{}: extract_file failed: {e}", case.case_id))?;
+    if ext.has_syntax_errors {
+        return Err(format!("{}: syntax error in dataset case", case.case_id));
+    }
+    if ext.subjects.len() != 1 {
+        return Err(format!(
+            "{}: expected exactly 1 extracted subject, got {}",
+            case.case_id,
+            ext.subjects.len()
+        ));
+    }
+    let subj = &ext.subjects[0];
+    let live_state = format_subject_state(&subj.normalized_comment, &subj.normalized_anchor);
+    Ok((live_state, subj.context_digest))
 }
 
 pub fn expected_case_request_digest(
@@ -243,18 +275,21 @@ pub fn expected_case_request_digest(
     rule: &RuleSpec,
     provider: ProviderKind,
     model: &ModelPin,
-) -> Digest256 {
+) -> Result<(String, Digest256), String> {
+    let (live_state, context_digest) = extract_case_live_state(case)?;
     let instructions = rule.format_instructions();
-    compute_eval_request_digest(&EvalRequestKey {
+    let context_layer = format!("adjacent:{}", context_digest.to_hex());
+    let digest = compute_eval_request_digest(&EvalRequestKey {
         provider,
         model,
         model_epoch: 1,
         rule_id: &rule.id,
         rule_digest: rule.rule_digest,
-        context_layer: "adjacent",
-        state: &case.state,
+        context_layer: &context_layer,
+        state: &live_state,
         question: &instructions,
-    })
+    });
+    Ok((live_state, digest))
 }
 
 fn builtin_rules_by_id() -> Result<BTreeMap<String, RuleSpec>, String> {
@@ -266,8 +301,52 @@ fn builtin_rules_by_id() -> Result<BTreeMap<String, RuleSpec>, String> {
     Ok(map)
 }
 
+pub type ManifestBandKey = (ProviderKind, ModelPin, RuleId);
+pub type ManifestBandMap = BTreeMap<ManifestBandKey, (String, GateBand)>;
+
+/// Validates schema and key uniqueness of a `CalibrationManifest`, returning bands keyed by
+/// `(provider, model, rule_id)` so multi-model manifests never overwrite one model with another.
+pub fn parse_manifest_bands(manifest: &CalibrationManifest) -> Result<ManifestBandMap, String> {
+    if manifest.schema != "cerno.calibration.v1" {
+        return Err(format!("unknown calibration schema '{}'", manifest.schema));
+    }
+    let mut out = BTreeMap::new();
+    for entry in &manifest.rules {
+        let lo = entry
+            .pass_below_ppm
+            .map(Score::try_from_ppm)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let hi = entry
+            .flag_at_ppm
+            .map(Score::try_from_ppm)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let wobble = PpmDelta::try_new(entry.wobble_ppm).map_err(|e| e.to_string())?;
+        let band = GateBand::new(lo, hi, wobble, entry.score_range).map_err(|e| e.to_string())?;
+        let key = (entry.provider, entry.model.clone(), entry.rule_id.clone());
+        if out
+            .insert(key, (entry.rule_digest_hex.clone(), band))
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate calibration manifest entry for ({:?}, {}, {})",
+                entry.provider,
+                entry.model.as_str(),
+                entry.rule_id.as_str()
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Computes Mondrian split-conformal thresholds (`flag_at` from clean quantile, `pass_below` from
-/// defect quantile) with explicit ceiling-saturation guarding for clamped models (e.g. Gemini 0.99).
+/// defect quantile) with strict tie handling and ceiling-saturation guarding.
+///
+/// Because `evaluate_gate` triggers `Flag` on closed `score >= flag_at_eff`, finite-sample
+/// split-conformal coverage under arbitrary ties requires `flag_at = q_clean + 1` (strictly above
+/// the clean quantile `s_{(k_hi)}`). If `q_clean >= ceil`, no reachable score exceeds the quantile,
+/// so automated `Flag` is explicitly capped (`flag_at_ppm = None`, `automation_capped = true`).
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit conformal calibration parameters keep call sites auditable"
@@ -312,7 +391,7 @@ pub fn mondrian_calibrate_rule(
         if !seen_ids.insert(c.case_id.as_str()) {
             return Err(format!("duplicate case_id {} in dataset", c.case_id));
         }
-        let expected_digest = expected_case_request_digest(c, rule, provider, model);
+        let (_, expected_digest) = expected_case_request_digest(c, rule, provider, model)?;
         let rec = rec_by_case.get(c.case_id.as_str()).ok_or_else(|| {
             format!(
                 "missing eval record for case_id '{}' ({})",
@@ -334,8 +413,22 @@ pub fn mondrian_calibrate_rule(
                 GroundTruth::Clean => clean_scores.push(score.ppm()),
                 GroundTruth::Defect => defect_scores.push(score.ppm()),
             },
-            EvalObservation::Failed { .. } => {}
+            EvalObservation::Failed { cause } => {
+                return Err(format!(
+                    "cannot calibrate on failed observation for case_id '{}': {:?}",
+                    c.case_id, cause
+                ));
+            }
         }
+    }
+
+    if clean_scores.is_empty() || defect_scores.is_empty() {
+        return Err(format!(
+            "insufficient scored samples for {}: clean={}, defect={}",
+            rule.id.as_str(),
+            clean_scores.len(),
+            defect_scores.len()
+        ));
     }
 
     clean_scores.sort_unstable();
@@ -347,48 +440,30 @@ pub fn mondrian_calibrate_rule(
     let floor_ppm = score_range.floor().ppm();
 
     let clean_at_ceil = clean_scores.iter().filter(|&&s| s >= ceil_ppm).count();
-    let ceiling_clean_contamination = if n_c == 0 {
-        1.0
-    } else {
-        clean_at_ceil as f64 / n_c as f64
-    };
+    let ceiling_clean_contamination = clean_at_ceil as f64 / n_c as f64;
 
     // Mondrian upper quantile: k_hi = ceil((n_c + 1) * (1 - alpha_clean)).
+    // Strict `q_clean + 1` ensures `score >= flag_at` <=> `score > s_{(k_hi)}`, preserving
+    // `P(Flag | Clean) <= alpha_clean` even under arbitrary score ties.
     let k_hi = (((n_c + 1) as f64) * (1.0 - alpha_clean)).ceil() as usize;
-    let mut raw_flag_at: Option<u32> = if n_c == 0 || k_hi == 0 || k_hi > n_c {
+    let mut raw_flag_at: Option<u32> = if k_hi == 0 || k_hi > n_c {
         None
     } else {
-        let cand = clean_scores[k_hi - 1];
-        // Handle ties and clamped ceiling buckets: verify empirical FPR at `score >= threshold`
-        // does not exceed `alpha_clean`.
-        let fp_at_cand = clean_scores.iter().filter(|&&s| s >= cand).count();
-        if (fp_at_cand as f64 / n_c as f64) <= alpha_clean + 1e-12 {
-            Some(cand)
-        } else if cand < ceil_ppm {
-            let bumped = cand.saturating_add(1);
-            let fp_bumped = clean_scores.iter().filter(|&&s| s >= bumped).count();
-            if (fp_bumped as f64 / n_c as f64) <= alpha_clean + 1e-12 {
-                Some(bumped)
-            } else {
-                None
-            }
-        } else {
+        let q_clean = clean_scores[k_hi - 1];
+        if q_clean >= ceil_ppm {
             None
+        } else {
+            Some(q_clean.saturating_add(1))
         }
     };
 
-    // Guard clamped ceiling saturation explicitly.
-    if raw_flag_at.is_some_and(|hi| hi >= ceil_ppm) && ceiling_clean_contamination > alpha_clean {
-        raw_flag_at = None;
-    }
-
     // Mondrian lower quantile: k_lo = floor((n_d + 1) * alpha_defect).
+    // `evaluate_gate` already uses strict `< pass_below_eff`, so ties at `d_{(k_lo)}` escalate.
     let k_lo = (((n_d + 1) as f64) * alpha_defect).floor() as usize;
-    let mut raw_pass_below: Option<u32> = if n_d == 0 || k_lo == 0 || k_lo > n_d {
+    let mut raw_pass_below: Option<u32> = if k_lo == 0 || k_lo > n_d {
         None
     } else {
         let cand = defect_scores[k_lo - 1];
-        // Require `pass_below - wobble > floor` so `Pass` remains reachable (Core Invariant 3).
         if cand.saturating_sub(wobble_ppm) > floor_ppm {
             Some(cand)
         } else {
@@ -396,11 +471,9 @@ pub fn mondrian_calibrate_rule(
         }
     };
 
-    // When `pass_below_max > flag_at_min`, the clean and defect quantiles are strictly separated
-    // (every cutoff in `[flag_at_min, pass_below_max]` satisfies BOTH `FPR <= alpha_clean` and
-    // `FNR <= alpha_defect`). Pick the maximum-margin midpoint so `raw_pass_below <= raw_flag_at`
-    // while maximizing headroom on both sides (with `2 * wobble` escalation margin automatically
-    // added by `GateBand::new`).
+    // Strict separation (`pass_below_max > flag_at_min`): pick the maximum-margin midpoint inside
+    // `[flag_at_min, pass_below_max]`, which satisfies BOTH `score >= mid > q_clean` (FPR <= alpha_c)
+    // AND `score < mid <= d_{(k_lo)}` (FNR <= alpha_d).
     if let (Some(lo_max), Some(hi_min)) = (raw_pass_below, raw_flag_at)
         && lo_max > hi_min
     {
@@ -423,7 +496,6 @@ pub fn mondrian_calibrate_rule(
         .map_err(|e| e.to_string())?;
     let band = GateBand::new(lo_score, hi_score, wobble, score_range).map_err(|e| e.to_string())?;
 
-    // Compute empirical metrics on the calibrated band.
     let labels: Vec<EvalLabel> = rule_cases
         .iter()
         .map(|c| EvalLabel {
@@ -440,8 +512,6 @@ pub fn mondrian_calibrate_rule(
     let esc_total = metrics.escalated_defect + metrics.escalated_clean;
     let empirical_escalate_rate = (total_cases > 0).then(|| esc_total as f64 / total_cases as f64);
 
-    // Promote from Advisory to Standard only when automated Flag is reachable, FPR satisfies target,
-    // and recall demonstrates non-trivial automated detection (>= 50%).
     let promoted_severity = if !band.is_automation_capped()
         && metrics.fpr.is_some_and(|f| f <= alpha_clean + 1e-12)
         && metrics.recall.is_some_and(|r| r >= 0.50)
@@ -477,8 +547,9 @@ pub fn mondrian_calibrate_rule(
     })
 }
 
-/// Runs the T2 100% Replay Coverage Gate (`D-T4`): verifies every case's live `request_digest`
-/// matches committed `records` AND `manifest` rule digests match the current compiled code.
+/// Runs the T2 100% Replay Coverage Gate (`D-T4`): verifies every case extracts cleanly through
+/// `cerno-extract`, matches its live `request_digest` with a non-failed `Score` observation,
+/// and matches every `rule_digest` in the validated `CalibrationManifest`.
 pub fn run_t2_coverage_gate(
     cases: &[DatasetCase],
     records: &[EvalRecord],
@@ -487,6 +558,8 @@ pub fn run_t2_coverage_gate(
     model: &ModelPin,
 ) -> Result<T2CoverageReport, String> {
     let rules_map = builtin_rules_by_id()?;
+    let manifest_bands = parse_manifest_bands(manifest)?;
+
     let mut rec_by_case: BTreeMap<&str, &EvalRecord> = BTreeMap::new();
     for rec in records {
         if rec.run_index == 0
@@ -500,35 +573,25 @@ pub fn run_t2_coverage_gate(
 
     let mut band_by_rule: BTreeMap<String, GateBand> = BTreeMap::new();
     let mut manifest_rule_digest_matches = true;
-    for entry in &manifest.rules {
-        if entry.provider != provider || entry.model != *model {
+    for ((prov, mod_pin, rule_id), (digest_hex, band)) in &manifest_bands {
+        if *prov != provider || mod_pin != model {
             continue;
         }
-        let Some(live_rule) = rules_map.get(entry.rule_id.as_str()) else {
+        let Some(live_rule) = rules_map.get(rule_id.as_str()) else {
             manifest_rule_digest_matches = false;
             continue;
         };
-        if entry.rule_digest_hex != live_rule.rule_digest.to_hex() {
+        if *digest_hex != live_rule.rule_digest.to_hex() {
             manifest_rule_digest_matches = false;
         }
-        let lo = entry
-            .pass_below_ppm
-            .map(Score::try_from_ppm)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let hi = entry
-            .flag_at_ppm
-            .map(Score::try_from_ppm)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let wobble = PpmDelta::try_new(entry.wobble_ppm).map_err(|e| e.to_string())?;
-        let band = GateBand::new(lo, hi, wobble, entry.score_range).map_err(|e| e.to_string())?;
-        band_by_rule.insert(entry.rule_id.as_str().to_string(), band);
+        band_by_rule.insert(rule_id.as_str().to_string(), *band);
     }
 
     let mut total_expected = 0u64;
     let mut matched_digests = 0u64;
+    let mut scored_digests = 0u64;
     let mut stale_cases = Vec::new();
+    let mut failed_cases = Vec::new();
     let mut labels_by_rule: BTreeMap<String, Vec<EvalLabel>> = BTreeMap::new();
     let mut recs_by_rule: BTreeMap<String, Vec<EvalRecord>> = BTreeMap::new();
 
@@ -542,10 +605,18 @@ pub fn run_t2_coverage_gate(
             ));
             continue;
         };
-        let expected_digest = expected_case_request_digest(c, rule, provider, model);
+        let (_, expected_digest) = expected_case_request_digest(c, rule, provider, model)?;
         match rec_by_case.get(c.case_id.as_str()) {
             Some(rec) if rec.request_digest == expected_digest => {
                 matched_digests += 1;
+                match &rec.outcome {
+                    EvalObservation::Score { .. } => {
+                        scored_digests += 1;
+                    }
+                    EvalObservation::Failed { cause } => {
+                        failed_cases.push(format!("{}: {:?}", c.case_id, cause));
+                    }
+                }
                 labels_by_rule
                     .entry(c.rule_id.as_str().to_string())
                     .or_default()
@@ -581,7 +652,7 @@ pub fn run_t2_coverage_gate(
     let coverage = if total_expected == 0 {
         0.0
     } else {
-        matched_digests as f64 / total_expected as f64
+        scored_digests as f64 / total_expected as f64
     };
 
     Ok(T2CoverageReport {
@@ -589,9 +660,11 @@ pub fn run_t2_coverage_gate(
         model: model.clone(),
         total_expected,
         matched_digests,
+        scored_digests,
         coverage,
         manifest_rule_digest_matches,
         stale_cases,
+        failed_cases,
         per_rule_metrics,
     })
 }
@@ -619,10 +692,12 @@ fn outcome_bucket(obs: &EvalObservation, band: &GateBand) -> u8 {
 }
 
 /// Compares baseline vs candidate canary records for silent model version drift (`ADR-0006 §5`).
+/// Rejects empty inputs, verifies `(provider, requested_model, rule_id, request_digest)` parity,
+/// and looks up gate bands strictly by `(provider, requested_model, rule_id)`.
 pub fn evaluate_canary_drift(
     baseline: &[EvalRecord],
     candidate: &[EvalRecord],
-    band_by_rule: &BTreeMap<String, GateBand>,
+    band_by_key: &BTreeMap<(ProviderKind, ModelPin, RuleId), GateBand>,
     max_delta_threshold_ppm: u32,
     max_flips_threshold: u64,
 ) -> Result<DriftReport, EvalError> {
@@ -638,17 +713,36 @@ pub fn evaluate_canary_drift(
             return Err(EvalError::DuplicateRecord(r.case_id.clone()));
         }
     }
+    if base_map.is_empty() || cand_map.is_empty() {
+        return Err(EvalError::EmptyDataset);
+    }
 
     let mut missing_cases = Vec::new();
+    let mut extra_cases = Vec::new();
+    let mut request_mismatches = Vec::new();
     let mut deltas: Vec<u32> = Vec::new();
     let mut model_drifted = false;
     let mut boundary_flips = 0u64;
+
+    for &cid in cand_map.keys() {
+        if !base_map.contains_key(cid) {
+            extra_cases.push(cid.to_string());
+        }
+    }
 
     for (cid, b_rec) in &base_map {
         let Some(c_rec) = cand_map.get(cid) else {
             missing_cases.push((*cid).to_string());
             continue;
         };
+        if b_rec.provider != c_rec.provider
+            || b_rec.requested_model != c_rec.requested_model
+            || b_rec.rule_id != c_rec.rule_id
+            || b_rec.request_digest != c_rec.request_digest
+        {
+            request_mismatches.push((*cid).to_string());
+            continue;
+        }
         if b_rec.reported_model != c_rec.reported_model {
             model_drifted = true;
         }
@@ -660,11 +754,15 @@ pub fn evaluate_canary_drift(
                 deltas.push(bs.ppm().abs_diff(cs.ppm()));
             }
             _ => {
-                // Any transition to/from Failed counts as maximal drift.
                 deltas.push(1_000_000);
             }
         }
-        if let Some(band) = band_by_rule.get(b_rec.rule_id.as_str())
+        let key = (
+            b_rec.provider,
+            b_rec.requested_model.clone(),
+            b_rec.rule_id.clone(),
+        );
+        if let Some(band) = band_by_key.get(&key)
             && outcome_bucket(&b_rec.outcome, band) != outcome_bucket(&c_rec.outcome, band)
         {
             boundary_flips += 1;
@@ -688,6 +786,8 @@ pub fn evaluate_canary_drift(
     };
 
     let drift_detected = !missing_cases.is_empty()
+        || !extra_cases.is_empty()
+        || !request_mismatches.is_empty()
         || model_drifted
         || max_abs_delta_ppm > max_delta_threshold_ppm
         || boundary_flips > max_flips_threshold;
@@ -697,6 +797,8 @@ pub fn evaluate_canary_drift(
         candidate_count: cand_map.len() as u64,
         matched,
         missing_cases,
+        extra_cases,
+        request_mismatches,
         model_drifted,
         max_abs_delta_ppm,
         p95_abs_delta_ppm,
@@ -709,19 +811,19 @@ pub fn evaluate_canary_drift(
 }
 
 pub struct LiveDatasetConfig {
-    pub provider: ProviderKind,
-    pub model: ModelPin,
+    /// Out-of-repo user `Authority` resolved via `cerno::trust::resolve_user_trust` and
+    /// monotonically narrowed by CLI ceilings (ADR-0004 §2 / ADR-0005 §5).
+    pub authority: Authority,
+    pub grant: ModelGrant,
     pub concurrency: usize,
-    pub max_requests: u32,
-    pub max_micro_usd: u64,
-    pub trust: VerifiedRepoTrust,
     pub api_key: Secret,
 }
 
-/// Records live System 1 evaluations for a `DatasetCase` JSONL file using current compiled rules.
+/// Records live System 1 evaluations for a `DatasetCase` JSONL file using `cerno-extract`,
+/// current compiled rules, and an already-authorized out-of-repo `Authority`.
 pub fn record_dataset_live(
     cases: &[DatasetCase],
-    out_path: &Path,
+    out_path: Option<&Path>,
     cfg: LiveDatasetConfig,
 ) -> Result<Vec<EvalRecord>, String> {
     let rules_map = builtin_rules_by_id()?;
@@ -735,23 +837,6 @@ pub fn record_dataset_live(
         }
     }
 
-    let grant = ModelGrant::try_new(
-        cfg.provider,
-        cfg.model.clone(),
-        TrustBoundary::ExternalPaidProvider,
-    )
-    .map_err(|e| e.to_string())?;
-    let mut grants = BTreeSet::new();
-    grants.insert(grant.clone());
-    let authority = Authority::from_user_grant(
-        &cfg.trust,
-        true,
-        false,
-        grants,
-        cfg.max_requests,
-        cfg.max_micro_usd,
-        131_072,
-    );
     let shared_budget = Mutex::new(BudgetState::new());
     let next_idx = AtomicUsize::new(0);
     let results: Mutex<BTreeMap<usize, EvalRecord>> = Mutex::new(BTreeMap::new());
@@ -761,14 +846,16 @@ pub fn record_dataset_live(
         TypeSafe(SystemOneAdapter),
     }
 
-    let adapter = match cfg.provider {
+    let provider = cfg.grant.provider();
+    let model = cfg.grant.model().clone();
+    let adapter = match provider {
         ProviderKind::Gemini => Adapter::Gemini(GeminiDecisionAdapter::production(cfg.api_key)),
         ProviderKind::TypeSafe => Adapter::TypeSafe(SystemOneAdapter::typesafe(cfg.api_key)),
         _ => return Err("only Gemini and TypeSafe live recording are supported".to_string()),
     };
 
     let workers = cfg.concurrency.clamp(1, 12).min(cases.len().max(1));
-    let rate_micro = match cfg.provider {
+    let rate_micro = match provider {
         ProviderKind::Gemini => 100_000u64,
         ProviderKind::TypeSafe => 42_000u64,
         _ => 100_000u64,
@@ -786,22 +873,48 @@ pub fn record_dataset_live(
                     let Some(rule) = rules_map.get(case.rule_id.as_str()) else {
                         continue;
                     };
+                    let Ok((live_state, req_digest)) =
+                        expected_case_request_digest(case, rule, provider, &model)
+                    else {
+                        if let Ok(mut g) = results.lock() {
+                            g.insert(
+                                idx,
+                                EvalRecord {
+                                    schema_version: 1,
+                                    case_id: case.case_id.clone(),
+                                    rule_id: rule.id.clone(),
+                                    request_digest: Digest256::from_parts(
+                                        "invalid",
+                                        &[case.case_id.as_bytes()],
+                                    ),
+                                    provider,
+                                    requested_model: model.clone(),
+                                    reported_model: None,
+                                    model_epoch: 1,
+                                    run_index: 0,
+                                    outcome: EvalObservation::Failed {
+                                        cause: Cause::Defect(DefectCause::InvariantBroken),
+                                    },
+                                    input_tokens: 0,
+                                    s2_selection_reason: None,
+                                    s2_propensity_ppm: None,
+                                },
+                            );
+                        }
+                        continue;
+                    };
                     let instructions = rule.format_instructions();
-                    let req_digest =
-                        expected_case_request_digest(case, rule, cfg.provider, &cfg.model);
                     let path_denied = is_denied_secret_path(&case.path);
-                    let has_secret = contains_suspected_secret(&case.state);
+                    let has_secret = contains_suspected_secret(&live_state);
 
                     let wire_qid = rule.wire_question_id();
                     let mut qs = BTreeMap::new();
                     qs.insert(wire_qid.clone(), instructions);
 
                     let body_res = match &adapter {
-                        Adapter::Gemini(_) => {
-                            build_gemini_request_body(&cfg.model, &case.state, &qs)
-                        }
+                        Adapter::Gemini(_) => build_gemini_request_body(&model, &live_state, &qs),
                         Adapter::TypeSafe(_) => {
-                            build_systemone_request_body(&cfg.model, &case.state, &qs)
+                            build_systemone_request_body(&model, &live_state, &qs)
                         }
                     };
                     let Ok(body) = body_res else {
@@ -813,8 +926,8 @@ pub fn record_dataset_live(
                                     case_id: case.case_id.clone(),
                                     rule_id: rule.id.clone(),
                                     request_digest: req_digest,
-                                    provider: cfg.provider,
-                                    requested_model: cfg.model.clone(),
+                                    provider,
+                                    requested_model: model.clone(),
                                     reported_model: None,
                                     model_epoch: 1,
                                     run_index: 0,
@@ -840,7 +953,14 @@ pub fn record_dataset_live(
                         let Ok(mut bg) = shared_budget.lock() else {
                             break;
                         };
-                        authority.permit(&grant, body, path_denied, has_secret, est_micro, &mut bg)
+                        cfg.authority.permit(
+                            &cfg.grant,
+                            body,
+                            path_denied,
+                            has_secret,
+                            est_micro,
+                            &mut bg,
+                        )
                     };
 
                     let start = Instant::now();
@@ -897,8 +1017,8 @@ pub fn record_dataset_live(
                                                     },
                                                 );
                                             };
-                                            authority.permit(
-                                                &grant,
+                                            cfg.authority.permit(
+                                                &cfg.grant,
                                                 retry_body,
                                                 path_denied,
                                                 has_secret,
@@ -937,8 +1057,8 @@ pub fn record_dataset_live(
                                 case_id: case.case_id.clone(),
                                 rule_id: rule.id.clone(),
                                 request_digest: req_digest,
-                                provider: cfg.provider,
-                                requested_model: cfg.model.clone(),
+                                provider,
+                                requested_model: model.clone(),
                                 reported_model,
                                 model_epoch: 1,
                                 run_index: 0,
@@ -960,18 +1080,6 @@ pub fn record_dataset_live(
         .into_values()
         .collect();
 
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let file = File::create(out_path).map_err(|e| e.to_string())?;
-    let mut writer = BufWriter::new(file);
-    for rec in &ordered {
-        let line = serde_json::to_string(rec).map_err(|e| e.to_string())?;
-        writeln!(writer, "{line}").map_err(|e| e.to_string())?;
-    }
-    writer.flush().map_err(|e| e.to_string())?;
-
-    // Guard against unexpected missing records due to worker break.
     if ordered.len() != cases.len() {
         return Err(format!(
             "recorded {} of {} cases",
@@ -979,7 +1087,22 @@ pub fn record_dataset_live(
             cases.len()
         ));
     }
-    let _ = (TransientCause::Offline, UnjudgeableReason::DenyGlob);
+
+    if let Some(dest) = out_path {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let file = File::create(dest).map_err(|e| e.to_string())?;
+        let mut writer = BufWriter::new(file);
+        for rec in &ordered {
+            let line = serde_json::to_string(rec).map_err(|e| e.to_string())?;
+            writeln!(writer, "{line}").map_err(|e| e.to_string())?;
+        }
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+
     Ok(ordered)
 }
 
@@ -987,10 +1110,36 @@ pub fn record_dataset_live(
 mod tests {
     use super::*;
     use crate::load_jsonl;
+    use cerno_kernel::gate::TransientCause;
     use std::path::PathBuf;
 
     #[test]
-    fn anchoring_benchmark_achieves_at_least_95_percent_across_rust_and_typescript() {
+    fn all_v1_calibration_and_canary_cases_extract_cleanly_through_cerno_extract() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        for rel in [
+            "eval/datasets/v1/calibration.jsonl",
+            "eval/canary/v1/canary.jsonl",
+        ] {
+            let cases: Vec<DatasetCase> = load_jsonl(&root.join(rel)).unwrap();
+            let mut errs = Vec::new();
+            for c in &cases {
+                if let Err(e) = extract_case_live_state(c) {
+                    errs.push(e);
+                }
+            }
+            assert!(
+                errs.is_empty(),
+                "{rel} had {} extraction errors: {:?}",
+                errs.len(),
+                errs
+            );
+        }
+    }
+
+    #[test]
+    fn anchoring_benchmark_achieves_at_least_95_percent_and_counts_unsupported_languages() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -1007,29 +1156,37 @@ mod tests {
             report.accuracy,
             report.failures
         );
-        assert!(
-            report.rust_accuracy >= 0.95,
-            "rust anchoring accuracy {:.3} < 0.95; failures: {:?}",
-            report.rust_accuracy,
-            report.failures
-        );
-        assert!(
-            report.typescript_accuracy >= 0.95,
-            "typescript anchoring accuracy {:.3} < 0.95; failures: {:?}",
-            report.typescript_accuracy,
-            report.failures
-        );
+        assert!(report.rust_accuracy >= 0.95);
+        assert!(report.typescript_accuracy >= 0.95);
+        assert_eq!(report.unsupported_total, 0);
+
+        // An unsupported language must count in `total` and `failed`, lowering `accuracy`.
+        let mut with_bad = cases;
+        with_bad.push(AnchoringCase {
+            case_id: "bad-lang".into(),
+            language: "cobol".into(),
+            path: "src/a.cbl".into(),
+            comment_line: 1,
+            expected_owner_symbol: "x".into(),
+            expected_anchor_contains: "x".into(),
+            source: "".into(),
+        });
+        let bad_rep = evaluate_anchoring(&with_bad);
+        assert_eq!(bad_rep.total, 41);
+        assert_eq!(bad_rep.failed, 1);
+        assert_eq!(bad_rep.unsupported_total, 1);
+        assert!(bad_rep.accuracy < 1.0);
     }
 
     #[test]
-    fn mondrian_calibration_handles_clean_separation_and_ceiling_saturation() {
+    fn mondrian_calibration_enforces_strict_upper_quantile_on_ties_and_rejects_failures() {
         let rules = builtin_comment_rules().unwrap();
         let rule = &rules[0];
         let model = ModelPin::try_new("gemini-decision-1").unwrap();
 
         let mut cases = Vec::new();
         let mut records = Vec::new();
-        // 100 cleans in [0.01, 0.20], 40 defects in [0.85, 0.99] -> clean separation at alpha_c=0.01, alpha_d=0.05.
+        // 100 cleans: 99 low at 0.05, 1 high at 0.80; 40 defects at 0.70..0.95.
         for i in 0..100u32 {
             let case = DatasetCase {
                 case_id: format!("c-{i:03}"),
@@ -1038,10 +1195,15 @@ mod tests {
                 path: "src/lib.rs".into(),
                 rule_id: rule.id.clone(),
                 label: GroundTruth::Clean,
-                state: format!("// clean {i}\nfn f{i}() {{}}"),
+                state: format!("/// Clean doc {i}.\npub fn f{i}() {{}}"),
             };
-            let dig = expected_case_request_digest(&case, rule, ProviderKind::Gemini, &model);
-            let ppm = 10_000 + i * 1_900;
+            let (_, dig) =
+                expected_case_request_digest(&case, rule, ProviderKind::Gemini, &model).unwrap();
+            let ppm = if i == 99 {
+                800_000
+            } else {
+                50_000
+            };
             records.push(EvalRecord {
                 schema_version: 1,
                 case_id: case.case_id.clone(),
@@ -1070,10 +1232,11 @@ mod tests {
                 path: "src/lib.rs".into(),
                 rule_id: rule.id.clone(),
                 label: GroundTruth::Defect,
-                state: format!("// defect {i}\nfn d{i}() {{}}"),
+                state: format!("/// Defect doc {i}.\npub fn d{i}() {{}}"),
             };
-            let dig = expected_case_request_digest(&case, rule, ProviderKind::Gemini, &model);
-            let ppm = 850_000 + i * 3_500;
+            let (_, dig) =
+                expected_case_request_digest(&case, rule, ProviderKind::Gemini, &model).unwrap();
+            let ppm = 700_000 + i * 6_000;
             records.push(EvalRecord {
                 schema_version: 1,
                 case_id: case.case_id.clone(),
@@ -1095,6 +1258,7 @@ mod tests {
             cases.push(case);
         }
 
+        // Strict conformal upper bound must be `800_000 + 1 = 800_001` so a tied clean at 800_000 is NOT flagged!
         let cal = mondrian_calibrate_rule(
             rule,
             &cases,
@@ -1107,18 +1271,14 @@ mod tests {
             0.05,
         )
         .unwrap();
-        assert!(!cal.automation_capped);
-        assert_eq!(cal.promoted_severity, Severity::Standard);
-        assert!(cal.empirical_fpr.unwrap() <= 0.01);
-        assert!(cal.empirical_recall.unwrap() >= 0.99);
+        assert_eq!(cal.flag_at_ppm, Some(800_001));
+        assert_eq!(cal.empirical_fpr, Some(0.0));
 
-        // Now saturate 5% of cleans at Gemini ceiling 0.99 -> must cap automation!
-        for rec in records.iter_mut().take(5) {
-            rec.outcome = EvalObservation::Score {
-                raw_decimal: "0.99".into(),
-                score: Score::try_from_ppm(990_000).unwrap(),
-            };
-        }
+        // Putting even 1 clean at Gemini ceiling 0.99 caps automated Flag (`flag_at = None`).
+        records[99].outcome = EvalObservation::Score {
+            raw_decimal: "0.99".into(),
+            score: Score::try_from_ppm(990_000).unwrap(),
+        };
         let sat = mondrian_calibrate_rule(
             rule,
             &cases,
@@ -1133,11 +1293,29 @@ mod tests {
         .unwrap();
         assert!(sat.automation_capped);
         assert_eq!(sat.flag_at_ppm, None);
-        assert_eq!(sat.promoted_severity, Severity::Advisory);
+
+        // Any failed observation must fail calibration outright.
+        records[0].outcome = EvalObservation::Failed {
+            cause: Cause::Transient(TransientCause::Offline),
+        };
+        assert!(
+            mondrian_calibrate_rule(
+                rule,
+                &cases,
+                &records,
+                ProviderKind::Gemini,
+                &model,
+                ScoreRange::GEMINI_DECISION_1,
+                0,
+                0.01,
+                0.05,
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn t2_replay_gate_enforces_100_percent_coverage_on_committed_v1_records() {
+    fn t2_replay_gate_enforces_100_percent_scored_coverage_on_committed_v1_records() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..");
@@ -1165,33 +1343,35 @@ mod tests {
                 run_t2_coverage_gate(&dataset, &records, &manifest, provider, &model).unwrap();
             assert_eq!(rep.total_expected, 280);
             assert_eq!(
-                rep.matched_digests, 280,
-                "stale eval records for {model_str}: {:?}",
-                rep.stale_cases
+                rep.scored_digests, 280,
+                "stale or failed eval records for {model_str}: stale={:?}, failed={:?}",
+                rep.stale_cases, rep.failed_cases
             );
+            assert!(rep.failed_cases.is_empty());
             assert!(rep.manifest_rule_digest_matches);
         }
 
-        // Mutating one case's state invalidates its request_digest and drops coverage below 100%.
-        let mut stale_dataset = dataset;
-        stale_dataset[0].state.push_str("\n// prompt-drift");
+        // Turning one observation into `Failed` keeps digest match but drops `scored_digests` < 280.
         let gemini = ModelPin::try_new("gemini-decision-1").unwrap();
-        let gemini_recs: Vec<EvalRecord> =
+        let mut failed_recs: Vec<EvalRecord> =
             load_jsonl(&root.join("eval/calibration/v1/gemini-decision-1.records.jsonl")).unwrap();
-        let stale_rep = run_t2_coverage_gate(
-            &stale_dataset,
-            &gemini_recs,
+        failed_recs[0].outcome = EvalObservation::Failed {
+            cause: Cause::Transient(TransientCause::Unreachable),
+        };
+        let fail_rep = run_t2_coverage_gate(
+            &dataset,
+            &failed_recs,
             &manifest,
             ProviderKind::Gemini,
             &gemini,
         )
         .unwrap();
-        assert_eq!(stale_rep.matched_digests, 279);
-        assert_eq!(stale_rep.stale_cases.len(), 1);
+        assert_eq!(fail_rep.scored_digests, 279);
+        assert_eq!(fail_rep.failed_cases.len(), 1);
     }
 
     #[test]
-    fn canary_drift_detects_score_shift_and_model_version_change() {
+    fn canary_drift_rejects_empty_and_mismatched_requests_and_uses_model_specific_bands() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..");
@@ -1200,30 +1380,58 @@ mod tests {
                 .unwrap();
         assert_eq!(base.len(), 32);
 
-        let band = GateBand::new(
-            Some(Score::try_from_ppm(790_846).unwrap()),
-            Some(Score::try_from_ppm(837_115).unwrap()),
-            PpmDelta::ZERO,
-            ScoreRange::GEMINI_DECISION_1,
-        )
-        .unwrap();
-        let mut bands = BTreeMap::new();
-        bands.insert("comment/contradicts-code".to_string(), band);
+        let man_text =
+            fs::read_to_string(root.join("eval/calibration/v1/calibration.json")).unwrap();
+        let manifest: CalibrationManifest = serde_json::from_str(&man_text).unwrap();
+        let bands: BTreeMap<_, _> = parse_manifest_bands(&manifest)
+            .unwrap()
+            .into_iter()
+            .map(|(k, (_, b))| (k, b))
+            .collect();
+
+        // Empty baseline must fail with EmptyDataset.
+        assert!(matches!(
+            evaluate_canary_drift(&[], &base, &bands, 50_000, 0),
+            Err(EvalError::EmptyDataset)
+        ));
 
         let clean = evaluate_canary_drift(&base, &base, &bands, 50_000, 0).unwrap();
         assert!(!clean.drift_detected);
         assert_eq!(clean.matched, 32);
-        assert_eq!(clean.max_abs_delta_ppm, 0);
 
-        // Simulate silent score drift on case 0.
-        let mut drifted = base.clone();
-        drifted[0].outcome = EvalObservation::Score {
-            raw_decimal: "0.01".into(),
-            score: Score::try_from_ppm(10_000).unwrap(),
+        // Request digest mismatch must trigger drift even if scores match.
+        let mut wrong_req = base.clone();
+        wrong_req[0].request_digest = Digest256::from_parts("other", &[b"x"]);
+        let mis = evaluate_canary_drift(&base, &wrong_req, &bands, 50_000, 0).unwrap();
+        assert!(mis.drift_detected);
+        assert_eq!(mis.request_mismatches.len(), 1);
+
+        // Verify Gemini band (not Jev band!) detects a small score shift across Gemini's flag boundary.
+        let mut boundary_shift = base.clone();
+        let gemini_contra_band = bands
+            .get(&(
+                ProviderKind::Gemini,
+                ModelPin::try_new("gemini-decision-1").unwrap(),
+                RuleId::try_new("comment/contradicts-code").unwrap(),
+            ))
+            .unwrap();
+        let flag_eff = gemini_contra_band.flag_at_eff().unwrap().ppm();
+        // Move a flagged Gemini contradicts-code case just below Gemini's flag_at (delta < 50_000)
+        // while staying above Jev's 710_000 flag_at.
+        let target_idx = boundary_shift
+            .iter()
+            .position(|r| {
+                r.rule_id.as_str() == "comment/contradicts-code"
+                    && matches!(r.outcome, EvalObservation::Score { score, .. } if score.ppm() >= flag_eff && score.ppm() < flag_eff + 45_000)
+            })
+            .unwrap_or(0);
+        let below = flag_eff.saturating_sub(5_000);
+        boundary_shift[target_idx].outcome = EvalObservation::Score {
+            raw_decimal: format!("0.{below:06}"),
+            score: Score::try_from_ppm(below).unwrap(),
         };
-        let rep = evaluate_canary_drift(&base, &drifted, &bands, 50_000, 0).unwrap();
-        assert!(rep.drift_detected);
-        assert!(rep.max_abs_delta_ppm > 50_000);
-        assert!(rep.boundary_flips >= 1);
+        let flip_rep = evaluate_canary_drift(&base, &boundary_shift, &bands, 50_000, 0).unwrap();
+        assert!(flip_rep.drift_detected);
+        assert!(flip_rep.boundary_flips >= 1);
     }
 }

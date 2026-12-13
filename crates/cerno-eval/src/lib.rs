@@ -71,6 +71,8 @@ pub enum EvalError {
     DuplicateRecord(String),
     #[error("duplicate label for case_id '{0}'")]
     DuplicateLabel(String),
+    #[error("evaluation dataset or baseline records must not be empty")]
+    EmptyDataset,
 }
 
 pub fn load_jsonl<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>, EvalError> {

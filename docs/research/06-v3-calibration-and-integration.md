@@ -19,18 +19,18 @@ comment/contradicts-code -> 400 {"error":{"message":"* CreateDecisionRequest.que
 comment_contradicts_code -> 200 {"answers":{"comment_contradicts_code":{"confidence":0.99,"noul":0.01,"type":"noul"}},...}
 ```
 
-- 構造対策として、`rules.rs`に決定論的なワイヤキー変換(`encode_wire_question_id`: `/`→`__`、64文字超は`q_<16hex>`)を追加し、`http.rs::validate_request_envelope`で送信前に全キーの`[A-Za-z0-9_-]{1,64}`を強制検証するよう変更した。
+- 構造対策として、`rules.rs`に単射の決定論ワイヤキー変換(`encode_wire_question_id`: `_`→`__`、`/`→`_s`、64文字超は`q_0<32hex>`)を追加し、`http.rs::validate_request_envelope`で送信前に全キーの`[A-Za-z0-9_-]{1,64}`を強制検証するよう変更した。
 
 ## 3. 独立較正データセットv1(280件)のMondrian分割共形較正
 
-G0の`fit`(749件)と完全に独立したRust+TS/TSXデータセット(`eval/datasets/v1/calibration.jsonl`: 2ルール×[正常100件+欠陥40件]=280件)を実API記録し、$\alpha_c=0.01$･$\alpha_d=0.05$で較正した。
+G0の`fit`(749件)と完全に独立したRust+TS/TSXデータセット(`eval/datasets/v1/calibration.jsonl`: 2ルール×[正常100件+欠陥40件]=280件)を全件`cerno-extract::extract_file`+`format_subject_state`経由で実API記録し、同点安全上限(`q_clean + 1`)のMondrian分割共形較正($\alpha_c=0.01$･$\alpha_d=0.05$)を適用した。
 
-| プロバイダ | モデル | `wobble` | ルール | `pass_below` | `flag_at` | 実測FPR | 実測Recall | 0.99汚染 |
-|---|---|---|---|---|---|---|---|---|
-| Gemini | `gemini-decision-1` | `0 ppm` | `comment/contradicts-code` | `790,846` | `837,115` | `1.0%` (1/100) | `92.5%` (37/40) | `0.0%` |
-| Gemini | `gemini-decision-1` | `0 ppm` | `comment/restates-code` | `558,136` | `558,136` | `0.0%` (0/100) | `100.0%` (40/40) | `0.0%` |
-| TypeSafe | `jev-1.14.0` | `70,000 ppm` | `comment/contradicts-code` | `640,000` (実効`570,000`) | `640,000` (実効`710,000`) | `0.0%` (0/100) | `100.0%` (40/40) | `0.0%` |
-| TypeSafe | `jev-1.14.0` | `70,000 ppm` | `comment/restates-code` | `640,000` (実効`570,000`) | `640,000` (実効`710,000`) | `0.0%` (0/100) | `100.0%` (40/40) | `0.0%` |
+| プロバイダ | モデル | `wobble` | ルール | `pass_below` | `flag_at` | AUROC | Brier | 実測FPR | 実測Recall | 0.99汚染 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Gemini | `gemini-decision-1` | `0 ppm` | `comment/contradicts-code` | `790,846` | `837,116` | `0.9992` | `0.0391` | `0.0%` (0/100) | `92.5%` (37/40) | `0.0%` |
+| Gemini | `gemini-decision-1` | `0 ppm` | `comment/restates-code` | `558,137` | `558,137` | `1.0000` | `0.0072` | `0.0%` (0/100) | `100.0%` (40/40) | `0.0%` |
+| TypeSafe | `jev-1.14.0` | `70,000 ppm` | `comment/contradicts-code` | `595,000` (実効`525,000`) | `595,000` (実効`665,000`) | `1.0000` | `0.0181` | `0.0%` (0/100) | `100.0%` (40/40) | `0.0%` |
+| TypeSafe | `jev-1.14.0` | `70,000 ppm` | `comment/restates-code` | `620,000` (実効`550,000`) | `620,000` (実効`690,000`) | `1.0000` | `0.0232` | `0.0%` (0/100) | `100.0%` (40/40) | `0.0%` |
 
 - T2網羅率ゲート(`cerno-eval t2-gate`): Gemini 280/280 (100%)、TypeSafe 280/280 (100%)、`manifest_rule_digest_matches: true`。
 - 32件カナリア(`eval/canary/v1/`): Gemini 32/32、TypeSafe 32/32のベースラインを記録し、`cerno-eval drift`でスコア変動･境界反転･モデル版ドリフトの検知を単体テストおよびCLIで検証した。

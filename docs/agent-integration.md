@@ -132,11 +132,12 @@ status=$?; if [ "$status" -eq 1 ] || [ "$status" -eq 2 ]; then exit "$status"; f
     --candidate <candidate.records.jsonl> \
     --manifest eval/calibration/v1/calibration.json
 
-  # 実APIカナリア実行(明示許可フラグ必須)
+  # 実APIカナリア実行(リポジトリ外authority.toml + 明示許可フラグ必須)
   op-run cerno -- cargo run -p cerno-eval -- drift \
     --baseline eval/canary/v1/gemini-decision-1.baseline.records.jsonl \
     --canary eval/canary/v1/canary.jsonl \
     --manifest eval/calibration/v1/calibration.json \
+    --authority-config ~/.config/cerno/authority.toml \
     --provider gemini --model gemini-decision-1 \
     --allow-live-egress --paid-tier-confirmed
   ```

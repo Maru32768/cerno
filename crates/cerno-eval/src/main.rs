@@ -7,15 +7,19 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use cerno::backend::secret::Secret;
+use cerno::git::discover_repo_root_and_origin;
 use cerno::output::{emit_diag, write_stdout_line};
 use cerno::rules::builtin_comment_rules;
+use cerno::runner::RuntimeEnv;
+use cerno::trust::resolve_user_trust;
 use cerno_eval::spike::{LiveSpikeConfig, SpikeCase, run_live_spike};
 use cerno_eval::v3::{
     AnchoringCase, CalibrationManifest, DatasetCase, LiveDatasetConfig, evaluate_anchoring,
-    evaluate_canary_drift, mondrian_calibrate_rule, record_dataset_live, run_t2_coverage_gate,
+    evaluate_canary_drift, mondrian_calibrate_rule, parse_manifest_bands, record_dataset_live,
+    run_t2_coverage_gate,
 };
 use cerno_eval::{EvalLabel, evaluate_replay, load_jsonl};
-use cerno_kernel::authority::{ProviderKind, VerifiedRepoTrust};
+use cerno_kernel::authority::{ProviderKind, Restrictions, VerifiedRepoTrust};
 use cerno_kernel::diag::DiagCode;
 use cerno_kernel::exit::ExitStatus;
 use cerno_kernel::gate::GateBand;
@@ -112,7 +116,7 @@ enum EvalCommand {
         #[arg(long, default_value_t = 0.95)]
         min_accuracy: f64,
     },
-    /// Record live System 1 scores for a DatasetCase JSONL file using current compiled rules.
+    /// Record live System 1 scores for a DatasetCase JSONL file using out-of-repo authority.toml.
     RecordDataset {
         #[arg(long)]
         dataset: PathBuf,
@@ -122,12 +126,14 @@ enum EvalCommand {
         provider: ProviderPreset,
         #[arg(long)]
         model: String,
+        #[arg(long)]
+        authority_config: Option<PathBuf>,
         #[arg(long, default_value_t = 6)]
         concurrency: usize,
-        #[arg(long, default_value_t = 1000)]
-        max_requests: u32,
-        #[arg(long, default_value_t = 2_000_000)]
-        max_micro_usd: u64,
+        #[arg(long)]
+        max_requests: Option<u32>,
+        #[arg(long)]
+        max_micro_usd: Option<u64>,
         #[arg(long)]
         allow_live_egress: bool,
         #[arg(long)]
@@ -174,7 +180,11 @@ enum EvalCommand {
         #[arg(long)]
         canary: Option<PathBuf>,
         #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
         manifest: Option<PathBuf>,
+        #[arg(long)]
+        authority_config: Option<PathBuf>,
         #[arg(long, value_enum)]
         provider: Option<ProviderPreset>,
         #[arg(long)]
@@ -438,6 +448,7 @@ fn run() -> ExitStatus {
             out,
             provider,
             model,
+            authority_config,
             concurrency,
             max_requests,
             max_micro_usd,
@@ -461,33 +472,56 @@ fn run() -> ExitStatus {
                 return ExitStatus::UsageOrConfig;
             };
             let kind: ProviderKind = provider.into();
-            let env_var = match kind {
-                ProviderKind::Gemini => "GEMINI_API_KEY",
-                ProviderKind::TypeSafe => "TYPESAFE_API_KEY",
-                _ => {
-                    emit_diag(DiagCode::ConfigInvalid);
-                    return ExitStatus::UsageOrConfig;
-                }
+            let runtime_env = RuntimeEnv::capture_from_process();
+            let discover_dir = canon.parent().unwrap_or(&canon);
+            let Ok((repo_root, origin_url)) = discover_repo_root_and_origin(discover_dir) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
             };
-            let Some(api_key) = env::var(env_var).ok().and_then(|v| Secret::try_new(v).ok()) else {
+            let Ok(resolved) = resolve_user_trust(
+                &repo_root,
+                origin_url.as_deref(),
+                authority_config.as_deref(),
+                runtime_env.home_dir.as_deref(),
+                Some(kind),
+            ) else {
+                emit_diag(DiagCode::ConfigInvalid);
+                return ExitStatus::UsageOrConfig;
+            };
+            let Some(active) = resolved
+                .active_target
+                .filter(|t| t.grant.provider() == kind && *t.grant.model() == model_pin)
+            else {
+                emit_diag(DiagCode::OfflineModeActive);
+                return ExitStatus::Incomplete;
+            };
+            let authority = resolved.authority.narrowed_by(&Restrictions {
+                force_offline: false,
+                disable_local_models: true,
+                max_requests,
+                max_micro_usd,
+                max_input_bytes: None,
+            });
+            if !authority.egress_enabled() {
+                emit_diag(DiagCode::OfflineModeActive);
+                return ExitStatus::Incomplete;
+            }
+            let api_key_opt = match kind {
+                ProviderKind::Gemini => runtime_env.gemini_api_key,
+                ProviderKind::TypeSafe => runtime_env.typesafe_api_key,
+                _ => None,
+            };
+            let Some(api_key) = api_key_opt else {
                 emit_diag(DiagCode::ProviderCredentialsRejected);
                 return ExitStatus::Incomplete;
             };
-            let trust = VerifiedRepoTrust {
-                repo_label: canon.display().to_string(),
-                local_path_verified: canon.is_file(),
-                remote_corroborated: paid_tier_confirmed,
-            };
             match record_dataset_live(
                 &cases,
-                &out,
+                Some(&out),
                 LiveDatasetConfig {
-                    provider: kind,
-                    model: model_pin,
+                    authority,
+                    grant: active.grant,
                     concurrency,
-                    max_requests,
-                    max_micro_usd,
-                    trust,
                     api_key,
                 },
             ) {
@@ -622,6 +656,8 @@ fn run() -> ExitStatus {
             };
             let passed = report.total_expected > 0
                 && report.matched_digests == report.total_expected
+                && report.scored_digests == report.total_expected
+                && report.failed_cases.is_empty()
                 && report.manifest_rule_digest_matches;
             match serde_json::to_string_pretty(&report) {
                 Ok(json) if write_stdout_line(&json).is_ok() => {
@@ -641,7 +677,9 @@ fn run() -> ExitStatus {
             baseline,
             candidate,
             canary,
+            out,
             manifest,
+            authority_config,
             provider,
             model,
             max_delta_ppm,
@@ -681,35 +719,57 @@ fn run() -> ExitStatus {
                     return ExitStatus::UsageOrConfig;
                 };
                 let kind: ProviderKind = prov.into();
-                let env_var = match kind {
-                    ProviderKind::Gemini => "GEMINI_API_KEY",
-                    ProviderKind::TypeSafe => "TYPESAFE_API_KEY",
-                    _ => {
-                        emit_diag(DiagCode::ConfigInvalid);
-                        return ExitStatus::UsageOrConfig;
-                    }
-                };
-                let Some(api_key) = env::var(env_var).ok().and_then(|v| Secret::try_new(v).ok())
+                let runtime_env = RuntimeEnv::capture_from_process();
+                let discover_dir = canon.parent().unwrap_or(&canon);
+                let Ok((repo_root, origin_url)) = discover_repo_root_and_origin(discover_dir)
                 else {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                let Ok(resolved) = resolve_user_trust(
+                    &repo_root,
+                    origin_url.as_deref(),
+                    authority_config.as_deref(),
+                    runtime_env.home_dir.as_deref(),
+                    Some(kind),
+                ) else {
+                    emit_diag(DiagCode::ConfigInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                let Some(active) = resolved
+                    .active_target
+                    .filter(|t| t.grant.provider() == kind && *t.grant.model() == model_pin)
+                else {
+                    emit_diag(DiagCode::OfflineModeActive);
+                    return ExitStatus::Incomplete;
+                };
+                let authority = resolved.authority.narrowed_by(&Restrictions {
+                    force_offline: false,
+                    disable_local_models: true,
+                    max_requests: Some(128),
+                    max_micro_usd: Some(500_000),
+                    max_input_bytes: None,
+                });
+                if !authority.egress_enabled() {
+                    emit_diag(DiagCode::OfflineModeActive);
+                    return ExitStatus::Incomplete;
+                }
+                let api_key_opt = match kind {
+                    ProviderKind::Gemini => runtime_env.gemini_api_key,
+                    ProviderKind::TypeSafe => runtime_env.typesafe_api_key,
+                    _ => None,
+                };
+                let Some(api_key) = api_key_opt else {
                     emit_diag(DiagCode::ProviderCredentialsRejected);
                     return ExitStatus::Incomplete;
                 };
-                let trust = VerifiedRepoTrust {
-                    repo_label: canon.display().to_string(),
-                    local_path_verified: canon.is_file(),
-                    remote_corroborated: paid_tier_confirmed,
-                };
-                let tmp_out = env::temp_dir().join("cerno-canary-live.records.jsonl");
                 match record_dataset_live(
                     &cases,
-                    &tmp_out,
+                    out.as_deref(),
                     LiveDatasetConfig {
-                        provider: kind,
-                        model: model_pin,
+                        authority,
+                        grant: active.grant,
                         concurrency: 4,
-                        max_requests: 128,
-                        max_micro_usd: 500_000,
-                        trust,
                         api_key,
                     },
                 ) {
@@ -724,7 +784,7 @@ fn run() -> ExitStatus {
                 return ExitStatus::UsageOrConfig;
             };
 
-            let mut band_by_rule: BTreeMap<String, GateBand> = BTreeMap::new();
+            let mut band_by_key = BTreeMap::new();
             if let Some(man_path) = manifest {
                 let Ok(man_text) = fs::read_to_string(&man_path) else {
                     emit_diag(DiagCode::ConfigInvalid);
@@ -735,24 +795,19 @@ fn run() -> ExitStatus {
                     emit_diag(DiagCode::ConfigInvalid);
                     return ExitStatus::UsageOrConfig;
                 };
-                for entry in &man.rules {
-                    let (Ok(lo), Ok(hi), Ok(w)) = (
-                        entry.pass_below_ppm.map(Score::try_from_ppm).transpose(),
-                        entry.flag_at_ppm.map(Score::try_from_ppm).transpose(),
-                        PpmDelta::try_new(entry.wobble_ppm),
-                    ) else {
-                        continue;
-                    };
-                    if let Ok(band) = GateBand::new(lo, hi, w, entry.score_range) {
-                        band_by_rule.insert(entry.rule_id.as_str().to_string(), band);
-                    }
+                let Ok(parsed_bands) = parse_manifest_bands(&man) else {
+                    emit_diag(DiagCode::CalibrationBandInvalid);
+                    return ExitStatus::UsageOrConfig;
+                };
+                for (k, (_, b)) in parsed_bands {
+                    band_by_key.insert(k, b);
                 }
             }
 
             let Ok(report) = evaluate_canary_drift(
                 &base_recs,
                 &cand_recs,
-                &band_by_rule,
+                &band_by_key,
                 max_delta_ppm,
                 max_flips,
             ) else {

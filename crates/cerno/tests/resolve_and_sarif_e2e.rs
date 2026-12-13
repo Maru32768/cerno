@@ -119,7 +119,7 @@ impl MockGemini {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let body = format!(
-            r#"{{"answers":{{"comment__contradicts-code":{{"type":"noul","noul":{contradicts}}},"comment__restates-code":{{"type":"noul","noul":{restates}}}}},"usage":{{"total_input_tokens":80}}}}"#
+            r#"{{"answers":{{"comment_scontradicts-code":{{"type":"noul","noul":{contradicts}}},"comment_srestates-code":{{"type":"noul","noul":{restates}}}}},"usage":{{"total_input_tokens":80}}}}"#
         );
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
@@ -443,4 +443,73 @@ paid_tier_confirmed = true
         ],
     );
     assert_eq!(bad_out.status.code(), Some(2));
+
+    // `--output` and `--blind-packets` pointing to the same file is rejected (Exit 2).
+    let collide_dir = TempDir::new().unwrap();
+    let shared_path = collide_dir.path().join("shared.json");
+    let collide = run_cerno(
+        &repo_dir,
+        &[
+            "check",
+            "--staged",
+            "--format",
+            "json",
+            "--output",
+            shared_path.to_str().unwrap(),
+            "--blind-packets",
+            shared_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(collide.status.code(), Some(2));
+}
+
+#[test]
+fn statement_comment_inheriting_secret_owner_symbol_is_redacted_across_all_outputs() {
+    let repo = TempDir::new().unwrap();
+    init_repo_at(repo.path(), None);
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    fs::write(repo.path().join("src/lib.rs"), "pub fn init() {}\n").unwrap();
+    git_ok(repo.path(), &["add", "."]);
+    git_ok(repo.path(), &["commit", "-m", "init"]);
+
+    // Statement-level comment inherits enclosing function name into `owner_symbol`;
+    // the secret-shaped token is only in the enclosing symbol name, not in the comment or anchor line.
+    let secret_symbol = "ghp_0123456789abcdef0123456789abcdef0123";
+    let src = format!(
+        "pub fn {secret_symbol}() -> i32 {{\n    // Keeps retry count bounded.\n    let retries = 3;\n    retries\n}}\n"
+    );
+    fs::write(repo.path().join("src/lib.rs"), src).unwrap();
+    git_ok(repo.path(), &["add", "src/lib.rs"]);
+
+    let artifacts = TempDir::new().unwrap();
+    let packets_path = artifacts.path().join("packets.json");
+
+    for format in [OutputFormat::Json, OutputFormat::Human, OutputFormat::Sarif] {
+        let mut opts = CheckOptions::offline_defaults(CheckTarget::Staged, format);
+        opts.offline = true;
+        opts.blind_packets = Some(packets_path.clone());
+        let exec = run_check_with_env(repo.path(), &opts, &RuntimeEnv::default());
+        assert_eq!(exec.status, ExitStatus::Ok);
+        let stdout = exec.stdout.unwrap_or_default();
+        assert!(
+            !stdout.contains(secret_symbol),
+            "secret-shaped owner_symbol leaked into {format:?} stdout"
+        );
+        if format == OutputFormat::Json {
+            assert!(
+                stdout.contains("SecretSuspected"),
+                "expected SecretSuspected classification for secret-named enclosing symbol"
+            );
+        } else if format == OutputFormat::Human {
+            assert!(
+                stdout.contains("Unjudgeable::SecretSuspected"),
+                "expected human output to report Unjudgeable::SecretSuspected"
+            );
+        }
+        let packets_raw = fs::read_to_string(&packets_path).unwrap_or_default();
+        assert!(
+            !packets_raw.contains(secret_symbol),
+            "secret-shaped owner_symbol leaked into blind packets"
+        );
+    }
 }

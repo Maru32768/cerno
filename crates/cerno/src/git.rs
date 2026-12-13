@@ -206,6 +206,17 @@ fn read_origin_remote_url(repo: &gix::Repository) -> Option<String> {
     std::str::from_utf8(val.as_ref()).ok().map(str::to_string)
 }
 
+/// Discovers the enclosing Git working tree root and its `remote.origin.url` without mutating disk.
+pub fn discover_repo_root_and_origin(cwd: &Path) -> Result<(PathBuf, Option<String>), GitError> {
+    let repo = gix::discover(cwd).map_err(|_| GitError::NotAGitRepository)?;
+    let repo_root = repo
+        .workdir()
+        .ok_or(GitError::BareRepository)?
+        .to_path_buf();
+    let origin = read_origin_remote_url(&repo);
+    Ok((repo_root, origin))
+}
+
 fn read_optional_worktree_small_file(path: &Path) -> Result<Option<Vec<u8>>, GitError> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => {
