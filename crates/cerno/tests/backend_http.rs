@@ -28,15 +28,49 @@ fn spawn_one_shot_server(
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
-        let mut buf = [0u8; 8192];
-        let n = stream.read(&mut buf).unwrap_or(0);
-        let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        // Drain full HTTP headers + Content-Length body before responding so Windows TCP does not
+        // send RST while the client is still writing the request body.
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr_end = pos + 4;
+                        let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
+                        let cl = hdr_text
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(hdr_end + cl);
+                    }
+                    if let Some(total) = expected_total
+                        && raw.len() >= total
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let req_text = String::from_utf8_lossy(&raw).into_owned();
         let resp = format!(
             "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{response_body}",
             response_body.len()
         );
         stream.write_all(resp.as_bytes()).expect("write response");
         stream.flush().expect("flush response");
+        if stream.shutdown(std::net::Shutdown::Write).is_err() {}
         req_text
     });
     (format!("http://{addr}/endpoint"), handle)
