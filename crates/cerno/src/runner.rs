@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cerno_kernel::authority::{Authority, BudgetState, ProviderKind};
+use cerno_kernel::authority::{Authority, BudgetState, PermittedRequest, ProviderKind};
 use cerno_kernel::gate::{Cause, DefectCause, GateBand, TransientCause};
 use cerno_kernel::primitives::{PpmDelta, Score, ScoreRange};
 use serde::Serialize;
@@ -269,111 +269,116 @@ pub fn execute_live_batch(
         }
     };
 
-    let shared_budget = Mutex::new(BudgetState::new());
+    // Phase A: deterministic input-order pre-flight permitting so concurrency never reorders
+    // which subjects receive budget vs `BudgetExhausted`, and secret/deny-glob rules always
+    // classify before any transient circuit-breaker or deadline exit.
+    struct PreparedSubject {
+        subject_idx: usize,
+        path_denied: bool,
+        secret_suspected: bool,
+        est_micro_usd: u64,
+        initial_req: PermittedRequest,
+    }
+
+    let mut preflight_results: BTreeMap<usize, SubjectScoresResult> = BTreeMap::new();
+    let mut prepared: VecDeque<PreparedSubject> = VecDeque::with_capacity(work_items.len());
+    let mut initial_budget = BudgetState::new();
+
+    for item in work_items {
+        let body = match adapter.build_body(params.target, &item.state_snippet, &item.questions) {
+            Ok(b) => b,
+            Err(_) => {
+                preflight_results.insert(
+                    item.subject_idx,
+                    Err(Cause::Defect(DefectCause::InvariantBroken)),
+                );
+                continue;
+            }
+        };
+        let est_micro_usd = estimate_micro_usd(params.target.grant.provider(), body.len());
+        match params.authority.permit(
+            &params.target.grant,
+            body,
+            item.path_denied,
+            item.secret_suspected,
+            est_micro_usd,
+            &mut initial_budget,
+        ) {
+            Ok(initial_req) => {
+                prepared.push_back(PreparedSubject {
+                    subject_idx: item.subject_idx,
+                    path_denied: item.path_denied,
+                    secret_suspected: item.secret_suspected,
+                    est_micro_usd,
+                    initial_req,
+                });
+            }
+            Err(cause) => {
+                preflight_results.insert(item.subject_idx, Err(cause));
+            }
+        }
+    }
+
+    if prepared.is_empty() {
+        return Ok(LiveBatchOutcome {
+            band,
+            results: preflight_results,
+            metrics: RunMetrics {
+                duplicate_input_subjects: params.duplicate_input_subjects,
+                eval_wall_ms: u64::try_from(phase_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                ..RunMetrics::default()
+            },
+        });
+    }
+
+    // Phase B: parallel execution of pre-permitted subjects. Retries draw fresh permits from
+    // `shared_budget` so total HTTP attempts and spend never exceed `Authority` ceilings.
+    let workers = params.concurrency.clamp(1, 16).min(prepared.len());
+    let max_retries = params.max_retries.min(3);
+    let queue = Mutex::new(prepared);
+    let shared_budget = Mutex::new(initial_budget);
     let auth_circuit_open = AtomicBool::new(false);
-    let next_idx = AtomicUsize::new(0);
     let requests_sent = AtomicU64::new(0);
     let attempts_total = AtomicU64::new(0);
     let input_tokens_total = AtomicU64::new(0);
     let latencies_ms: Mutex<Vec<u64>> = Mutex::new(Vec::with_capacity(work_items.len()));
-    let results: Mutex<BTreeMap<usize, SubjectScoresResult>> = Mutex::new(BTreeMap::new());
-
-    let workers = params.concurrency.clamp(1, 16).min(work_items.len());
-    let max_retries = params.max_retries.min(3);
+    let results: Mutex<BTreeMap<usize, SubjectScoresResult>> = Mutex::new(preflight_results);
 
     thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
                 loop {
-                    let wi = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if wi >= work_items.len() {
-                        break;
-                    }
-                    let item = &work_items[wi];
-
-                    let body = match adapter.build_body(
-                        params.target,
-                        &item.state_snippet,
-                        &item.questions,
-                    ) {
-                        Ok(b) => b,
-                        Err(_) => {
-                            if let Ok(mut g) = results.lock() {
-                                g.insert(
-                                    item.subject_idx,
-                                    Err(Cause::Defect(DefectCause::InvariantBroken)),
-                                );
-                            }
-                            continue;
-                        }
-                    };
-
-                    let est_micro_usd =
-                        estimate_micro_usd(params.target.grant.provider(), body.len());
-
-                    // Always check Authority::permit BEFORE circuit breaker so DenyGlob / SecretSuspected
-                    // are classified deterministically even after a 401/403 trip.
-                    let permit_res = {
-                        let Ok(mut budget_guard) = shared_budget.lock() else {
-                            if let Ok(mut g) = results.lock() {
-                                g.insert(
-                                    item.subject_idx,
-                                    Err(Cause::Defect(DefectCause::InvariantBroken)),
-                                );
-                            }
-                            continue;
+                    let item = {
+                        let Ok(mut q) = queue.lock() else {
+                            break;
                         };
-                        if auth_circuit_open.load(Ordering::Acquire) {
-                            // Still check secret/deny-glob without consuming budget when circuit is open.
-                            let mut dry_budget = BudgetState::new();
-                            match params.authority.permit(
-                                &params.target.grant,
-                                Vec::new(),
-                                item.path_denied,
-                                item.secret_suspected,
-                                0,
-                                &mut dry_budget,
-                            ) {
-                                Err(c @ Cause::Unjudgeable(_)) => Err(c),
-                                _ => Err(Cause::Transient(TransientCause::AuthRejected)),
-                            }
-                        } else if Instant::now() >= params.deadline {
-                            let mut dry_budget = BudgetState::new();
-                            match params.authority.permit(
-                                &params.target.grant,
-                                Vec::new(),
-                                item.path_denied,
-                                item.secret_suspected,
-                                0,
-                                &mut dry_budget,
-                            ) {
-                                Err(c @ Cause::Unjudgeable(_)) => Err(c),
-                                _ => Err(Cause::Transient(TransientCause::DeadlineExceeded)),
-                            }
-                        } else {
-                            params.authority.permit(
-                                &params.target.grant,
-                                body,
-                                item.path_denied,
-                                item.secret_suspected,
-                                est_micro_usd,
-                                &mut budget_guard,
-                            )
+                        match q.pop_front() {
+                            Some(it) => it,
+                            None => break,
                         }
                     };
 
-                    let mut req = match permit_res {
-                        Ok(p) => p,
-                        Err(cause) => {
-                            if let Ok(mut g) = results.lock() {
-                                g.insert(item.subject_idx, Err(cause));
-                            }
-                            continue;
+                    if auth_circuit_open.load(Ordering::Acquire) {
+                        if let Ok(mut g) = results.lock() {
+                            g.insert(
+                                item.subject_idx,
+                                Err(Cause::Transient(TransientCause::AuthRejected)),
+                            );
                         }
-                    };
+                        continue;
+                    }
+                    if Instant::now() >= params.deadline {
+                        if let Ok(mut g) = results.lock() {
+                            g.insert(
+                                item.subject_idx,
+                                Err(Cause::Transient(TransientCause::DeadlineExceeded)),
+                            );
+                        }
+                        continue;
+                    }
 
-                    requests_sent.fetch_add(1, Ordering::Relaxed);
                     let req_start = Instant::now();
+                    let mut req = item.initial_req;
                     let mut attempt = 0u32;
                     let outcome: SubjectScoresResult = loop {
                         if auth_circuit_open.load(Ordering::Acquire) {
@@ -382,9 +387,18 @@ pub fn execute_live_batch(
                         if Instant::now() >= params.deadline {
                             break Err(Cause::Transient(TransientCause::DeadlineExceeded));
                         }
+                        requests_sent.fetch_add(1, Ordering::Relaxed);
                         attempts_total.fetch_add(1, Ordering::Relaxed);
                         match adapter.ask_batch(req, params.deadline) {
                             Ok(batch) => {
+                                if Instant::now() >= params.deadline {
+                                    break Err(Cause::Transient(TransientCause::DeadlineExceeded));
+                                }
+                                if let Some(ref reported) = batch.reported_model
+                                    && reported != params.target.grant.model().as_str()
+                                {
+                                    break Err(Cause::Defect(DefectCause::InvariantBroken));
+                                }
                                 input_tokens_total
                                     .fetch_add(u64::from(batch.input_tokens), Ordering::Relaxed);
                                 let scores = batch
@@ -406,6 +420,30 @@ pub fn execute_live_batch(
                                 {
                                     break Err(cause);
                                 }
+                                if Instant::now() >= params.deadline {
+                                    break Err(Cause::Transient(TransientCause::DeadlineExceeded));
+                                }
+                                let retry_body = request.body().to_vec();
+                                drop(request);
+                                let retry_permit = {
+                                    let Ok(mut budget_guard) = shared_budget.lock() else {
+                                        break Err(Cause::Defect(DefectCause::InvariantBroken));
+                                    };
+                                    params.authority.permit(
+                                        &params.target.grant,
+                                        retry_body,
+                                        item.path_denied,
+                                        item.secret_suspected,
+                                        item.est_micro_usd,
+                                        &mut budget_guard,
+                                    )
+                                };
+                                let next_req = match retry_permit {
+                                    Ok(r) => r,
+                                    Err(budget_cause) => {
+                                        break Err(budget_cause);
+                                    }
+                                };
                                 attempt += 1;
                                 let backoff = Duration::from_millis(200u64 << attempt.min(3));
                                 let remaining = params
@@ -416,7 +454,7 @@ pub fn execute_live_batch(
                                     break Err(Cause::Transient(TransientCause::DeadlineExceeded));
                                 }
                                 thread::sleep(backoff.min(remaining));
-                                req = request;
+                                req = next_req;
                             }
                         }
                     };

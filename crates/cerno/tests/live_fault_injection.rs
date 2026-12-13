@@ -11,9 +11,10 @@ use std::time::Duration;
 use cerno::backend::secret::Secret;
 use cerno::check::{CheckOptions, CheckTarget, OutputFormat, run_check_with_env};
 use cerno::runner::RuntimeEnv;
+use cerno_kernel::authority::ProviderKind;
 use cerno_kernel::diag::DiagCode;
 use cerno_kernel::exit::{ExitStatus, UnjudgeablePolicy};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 #[expect(clippy::expect_used, reason = "integration test helper")]
@@ -137,6 +138,53 @@ impl ScriptedServer {
                             body.len()
                         );
                         drop(stream.write_all(resp.as_bytes()));
+                        drop(stream.flush());
+                        drop(stream.shutdown(Shutdown::Write));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            url: format!("http://{addr}/v1beta/decisions"),
+            requests,
+            count,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    #[expect(clippy::expect_used, reason = "mock HTTP server test helper")]
+    fn start_raw<F>(handler: F) -> Self
+    where
+        F: Fn(usize, &str, &mut TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let reqs_bg = Arc::clone(&requests);
+        let cnt_bg = Arc::clone(&count);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking stream");
+                        let raw_req = drain_http_request(&mut stream);
+                        let idx = cnt_bg.fetch_add(1, Ordering::SeqCst);
+                        if let Ok(mut g) = reqs_bg.lock() {
+                            g.push(raw_req.clone());
+                        }
+                        handler(idx, &raw_req, &mut stream);
                         drop(stream.flush());
                         drop(stream.shutdown(Shutdown::Write));
                     }
@@ -509,9 +557,21 @@ fn fault_injection_matrix_produces_zero_false_pass() {
         on_unjudgeable: UnjudgeablePolicy,
         expected_exit: ExitStatus,
         expected_diag: Option<DiagCode>,
+        expected_cause: Value,
     }
 
     let cases = [
+        FaultCase {
+            name: "403_forbidden",
+            status: "403 Forbidden",
+            body: r#"{"error":{"code":403}}"#,
+            delay: Duration::ZERO,
+            deadline_ms: 5_000,
+            on_unjudgeable: UnjudgeablePolicy::ReportOnly,
+            expected_exit: ExitStatus::Incomplete,
+            expected_diag: Some(DiagCode::ProviderCredentialsRejected),
+            expected_cause: json!({"Transient": "AuthRejected"}),
+        },
         FaultCase {
             name: "429_rate_limited",
             status: "429 Too Many Requests",
@@ -521,6 +581,7 @@ fn fault_injection_matrix_produces_zero_false_pass() {
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
             expected_exit: ExitStatus::Incomplete,
             expected_diag: Some(DiagCode::ProviderRateLimited),
+            expected_cause: json!({"Transient": "RateLimited"}),
         },
         FaultCase {
             name: "503_unreachable",
@@ -531,6 +592,7 @@ fn fault_injection_matrix_produces_zero_false_pass() {
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
             expected_exit: ExitStatus::Incomplete,
             expected_diag: Some(DiagCode::ProviderTransportFailed),
+            expected_cause: json!({"Transient": "Unreachable"}),
         },
         FaultCase {
             name: "400_safety_report_only",
@@ -541,6 +603,7 @@ fn fault_injection_matrix_produces_zero_false_pass() {
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
             expected_exit: ExitStatus::Ok,
             expected_diag: None,
+            expected_cause: json!({"Unjudgeable": "ProviderDeclined"}),
         },
         FaultCase {
             name: "400_safety_fail_policy",
@@ -551,6 +614,7 @@ fn fault_injection_matrix_produces_zero_false_pass() {
             on_unjudgeable: UnjudgeablePolicy::Fail,
             expected_exit: ExitStatus::Findings,
             expected_diag: None,
+            expected_cause: json!({"Unjudgeable": "ProviderDeclined"}),
         },
         FaultCase {
             name: "400_invalid_argument_defect",
@@ -561,6 +625,7 @@ fn fault_injection_matrix_produces_zero_false_pass() {
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
             expected_exit: ExitStatus::Internal,
             expected_diag: Some(DiagCode::InternalDefect),
+            expected_cause: json!({"Defect": "RequestRejected"}),
         },
         FaultCase {
             name: "200_corrupt_json_defect",
@@ -571,6 +636,18 @@ fn fault_injection_matrix_produces_zero_false_pass() {
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
             expected_exit: ExitStatus::Internal,
             expected_diag: Some(DiagCode::InternalDefect),
+            expected_cause: json!({"Defect": "InvariantBroken"}),
+        },
+        FaultCase {
+            name: "200_unknown_answer_type_defect",
+            status: "200 OK",
+            body: r#"{"answers":{"comment/contradicts-code":{"type":"abstain","noul":0.05},"comment/restates-code":{"type":"noul","noul":0.05}},"usage":{"total_input_tokens":50}}"#,
+            delay: Duration::ZERO,
+            deadline_ms: 5_000,
+            on_unjudgeable: UnjudgeablePolicy::ReportOnly,
+            expected_exit: ExitStatus::Internal,
+            expected_diag: Some(DiagCode::InternalDefect),
+            expected_cause: json!({"Defect": "InvariantBroken"}),
         },
         FaultCase {
             name: "200_out_of_range_gemini_score_defect",
@@ -581,6 +658,7 @@ fn fault_injection_matrix_produces_zero_false_pass() {
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
             expected_exit: ExitStatus::Internal,
             expected_diag: Some(DiagCode::InternalDefect),
+            expected_cause: json!({"Defect": "InvariantBroken"}),
         },
         FaultCase {
             name: "hang_past_deadline",
@@ -591,6 +669,7 @@ fn fault_injection_matrix_produces_zero_false_pass() {
             on_unjudgeable: UnjudgeablePolicy::ReportOnly,
             expected_exit: ExitStatus::Incomplete,
             expected_diag: Some(DiagCode::DeadlineReached),
+            expected_cause: json!({"Transient": "DeadlineExceeded"}),
         },
     ];
 
@@ -617,6 +696,15 @@ fn fault_injection_matrix_produces_zero_false_pass() {
             "false Pass observed in fault case {}",
             fc.name
         );
+        let report_cases = report["cases"].as_array().unwrap();
+        assert_eq!(report_cases.len(), 2, "fault case {}", fc.name);
+        for c in report_cases {
+            assert_eq!(
+                c["outcome"]["Indeterminate"]["cause"], fc.expected_cause,
+                "unexpected cause in fault case {}",
+                fc.name
+            );
+        }
     }
 }
 
@@ -700,6 +788,10 @@ fn cli_rejects_in_repo_authority_and_supports_local_loopback_without_cloud_key()
     fs::write(&in_repo_cfg, "").unwrap();
     let bad = Command::new(env!("CARGO_BIN_EXE_cerno"))
         .current_dir(repo_dir.path())
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("TYPESAFE_API_KEY")
         .args([
             "check",
             "--staged",
@@ -743,6 +835,8 @@ model = "clef-flash-q4"
 
     let ok = Command::new(env!("CARGO_BIN_EXE_cerno"))
         .current_dir(repo_dir.path())
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
         .env_remove("GEMINI_API_KEY")
         .env_remove("TYPESAFE_API_KEY")
         .args([
@@ -765,4 +859,387 @@ model = "clef-flash-q4"
     assert_eq!(report["case_tally"]["pass"], 2);
     assert_eq!(report["metrics"]["live_requests_sent"], 1);
     assert_eq!(report["metrics"]["total_input_tokens"], 95);
+}
+
+#[test]
+fn retry_enforces_budget_cap_and_succeeds_within_headroom() {
+    let trusted_root = TempDir::new().unwrap();
+    let repo_dir = trusted_root.path().join("cerno-retry-budget");
+    init_repo_at(&repo_dir, Some("git@github.com:Maru32768/cerno.git"));
+
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    git_ok(&repo_dir, &["add", "."]);
+    git_ok(&repo_dir, &["commit", "-m", "init"]);
+
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        "/// Returns 1.\npub fn one() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    git_ok(&repo_dir, &["add", "src/lib.rs"]);
+
+    let cfg_dir = TempDir::new().unwrap();
+    let root_esc = trusted_root.path().display().to_string().replace('\\', "/");
+
+    // Case A: max_requests = 1, retries = 1 -> 503 on call 0 MUST NOT fire call 1.
+    let cfg_cap1 = cfg_dir.path().join("cap1.toml");
+    fs::write(
+        &cfg_cap1,
+        format!(
+            r#"
+[[personal_workspaces]]
+root_dir = "{root_esc}"
+remote_host = "github.com"
+remote_owner = "Maru32768"
+provider = "gemini"
+model = "gemini-decision-1"
+paid_tier_confirmed = true
+max_requests = 1
+"#
+        ),
+    )
+    .unwrap();
+
+    let server_a = ScriptedServer::start(|idx, _| {
+        if idx == 0 {
+            (
+                "503 Service Unavailable".into(),
+                r#"{"error":"overloaded"}"#.into(),
+                Duration::ZERO,
+            )
+        } else {
+            (
+                "200 OK".into(),
+                gemini_two_rule_response("0.05", "0.05"),
+                Duration::ZERO,
+            )
+        }
+    });
+
+    let mut opts_a = CheckOptions::offline_defaults(CheckTarget::Staged, OutputFormat::Json);
+    opts_a.authority_config = Some(cfg_cap1);
+    opts_a.retries = 1;
+    opts_a.loopback_endpoint_override = Some(server_a.url.clone());
+
+    let exec_a = run_check_with_env(&repo_dir, &opts_a, &env_with_gemini_key());
+    assert_eq!(exec_a.status, ExitStatus::Incomplete);
+    assert_eq!(exec_a.diag, Some(DiagCode::BudgetLimitReached));
+    assert_eq!(server_a.request_count(), 1);
+    let report_a: Value = serde_json::from_str(exec_a.stdout.as_deref().unwrap()).unwrap();
+    assert_eq!(report_a["case_tally"]["pass"], 0);
+    assert_eq!(report_a["case_tally"]["transient"], 2);
+    for c in report_a["cases"].as_array().unwrap() {
+        assert_eq!(
+            c["outcome"]["Indeterminate"]["cause"],
+            json!({"Transient": "BudgetExhausted"})
+        );
+    }
+
+    // Case B: max_requests = 2, retries = 1 -> 503 then 200 succeeds within budget cap.
+    let cfg_cap2 = cfg_dir.path().join("cap2.toml");
+    fs::write(
+        &cfg_cap2,
+        format!(
+            r#"
+[[personal_workspaces]]
+root_dir = "{root_esc}"
+remote_host = "github.com"
+remote_owner = "Maru32768"
+provider = "gemini"
+model = "gemini-decision-1"
+paid_tier_confirmed = true
+max_requests = 2
+"#
+        ),
+    )
+    .unwrap();
+
+    let server_b = ScriptedServer::start(|idx, _| {
+        if idx == 0 {
+            (
+                "503 Service Unavailable".into(),
+                r#"{"error":"overloaded"}"#.into(),
+                Duration::ZERO,
+            )
+        } else {
+            (
+                "200 OK".into(),
+                gemini_two_rule_response("0.05", "0.05"),
+                Duration::ZERO,
+            )
+        }
+    });
+
+    let mut opts_b = CheckOptions::offline_defaults(CheckTarget::Staged, OutputFormat::Json);
+    opts_b.authority_config = Some(cfg_cap2);
+    opts_b.retries = 1;
+    opts_b.loopback_endpoint_override = Some(server_b.url.clone());
+
+    let exec_b = run_check_with_env(&repo_dir, &opts_b, &env_with_gemini_key());
+    assert_eq!(exec_b.status, ExitStatus::Ok);
+    assert_eq!(server_b.request_count(), 2);
+    let report_b: Value = serde_json::from_str(exec_b.stdout.as_deref().unwrap()).unwrap();
+    assert_eq!(report_b["case_tally"]["pass"], 2);
+    assert_eq!(report_b["metrics"]["live_attempts"], 2);
+}
+
+#[test]
+fn truncated_body_slow_body_deadline_and_model_drift_produce_zero_false_pass() {
+    let trusted_root = TempDir::new().unwrap();
+    let repo_dir = trusted_root.path().join("cerno-wire-faults");
+    init_repo_at(&repo_dir, Some("git@github.com:Maru32768/cerno.git"));
+
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    git_ok(&repo_dir, &["add", "."]);
+    git_ok(&repo_dir, &["commit", "-m", "init"]);
+
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        "/// Returns 1.\npub fn one() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    git_ok(&repo_dir, &["add", "src/lib.rs"]);
+
+    let cfg_dir = TempDir::new().unwrap();
+    let cfg_path = cfg_dir.path().join("authority.toml");
+    write_personal_authority(&cfg_path, trusted_root.path(), "Maru32768");
+
+    // 1. Mid-stream truncated body (Content-Length 200, closes after partial JSON).
+    let trunc_server = ScriptedServer::start_raw(|_, _, stream| {
+        let partial = r#"{"answers":{"comment/contradicts-code":{"type":"noul","noul":0.05}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{partial}"
+        );
+        drop(stream.write_all(resp.as_bytes()));
+    });
+    let mut opts = CheckOptions::offline_defaults(CheckTarget::Staged, OutputFormat::Json);
+    opts.authority_config = Some(cfg_path.clone());
+    opts.retries = 0;
+    opts.loopback_endpoint_override = Some(trunc_server.url.clone());
+
+    let exec_trunc = run_check_with_env(&repo_dir, &opts, &env_with_gemini_key());
+    assert!(matches!(
+        exec_trunc.status,
+        ExitStatus::Incomplete | ExitStatus::Internal
+    ));
+    let report_trunc: Value = serde_json::from_str(exec_trunc.stdout.as_deref().unwrap()).unwrap();
+    assert_eq!(report_trunc["case_tally"]["pass"], 0);
+
+    // 2. Headers arrive immediately, body completes past deadline -> DeadlineExceeded, NOT Pass.
+    let slow_body_server = ScriptedServer::start_raw(|_, _, stream| {
+        let body = gemini_two_rule_response("0.05", "0.05");
+        let hdrs = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        drop(stream.write_all(hdrs.as_bytes()));
+        drop(stream.flush());
+        thread::sleep(Duration::from_millis(260));
+        drop(stream.write_all(body.as_bytes()));
+    });
+    let mut opts_slow = CheckOptions::offline_defaults(CheckTarget::Staged, OutputFormat::Json);
+    opts_slow.authority_config = Some(cfg_path);
+    opts_slow.retries = 0;
+    opts_slow.deadline_ms = 120;
+    opts_slow.loopback_endpoint_override = Some(slow_body_server.url.clone());
+
+    let exec_slow = run_check_with_env(&repo_dir, &opts_slow, &env_with_gemini_key());
+    assert_eq!(exec_slow.status, ExitStatus::Incomplete);
+    assert_eq!(exec_slow.diag, Some(DiagCode::DeadlineReached));
+    let report_slow: Value = serde_json::from_str(exec_slow.stdout.as_deref().unwrap()).unwrap();
+    assert_eq!(report_slow["case_tally"]["pass"], 0);
+    for c in report_slow["cases"].as_array().unwrap() {
+        assert_eq!(
+            c["outcome"]["Indeterminate"]["cause"],
+            json!({"Transient": "DeadlineExceeded"})
+        );
+    }
+
+    // 3. Mismatched `reported_model` from TypeSafe with low score -> InternalDefect, NOT Pass.
+    let ts_cfg = cfg_dir.path().join("typesafe.toml");
+    let root_esc = trusted_root.path().display().to_string().replace('\\', "/");
+    fs::write(
+        &ts_cfg,
+        format!(
+            r#"
+[[personal_workspaces]]
+root_dir = "{root_esc}"
+remote_host = "github.com"
+remote_owner = "Maru32768"
+provider = "typesafe"
+model = "jev-1.14.0"
+paid_tier_confirmed = true
+"#
+        ),
+    )
+    .unwrap();
+    let drift_server = ScriptedServer::start(|_, _| {
+        (
+            "200 OK".into(),
+            r#"{"model":"jev-1.13.0-unexpected","answers":{"comment/contradicts-code":{"type":"noul","noul":0.05},"comment/restates-code":{"type":"noul","noul":0.05}},"usage":{"input_tokens":50}}"#.into(),
+            Duration::ZERO,
+        )
+    });
+    let ts_env = RuntimeEnv {
+        home_dir: None,
+        gemini_api_key: None,
+        typesafe_api_key: Some(Secret::try_new("test-typesafe-secret").unwrap()),
+    };
+    let mut opts_ts = CheckOptions::offline_defaults(CheckTarget::Staged, OutputFormat::Json);
+    opts_ts.authority_config = Some(ts_cfg);
+    opts_ts.provider = Some(ProviderKind::TypeSafe);
+    opts_ts.retries = 0;
+    opts_ts.loopback_endpoint_override = Some(drift_server.url.clone());
+
+    let exec_ts = run_check_with_env(&repo_dir, &opts_ts, &ts_env);
+    assert_eq!(exec_ts.status, ExitStatus::Internal);
+    assert_eq!(exec_ts.diag, Some(DiagCode::InternalDefect));
+    let report_ts: Value = serde_json::from_str(exec_ts.stdout.as_deref().unwrap()).unwrap();
+    assert_eq!(report_ts["case_tally"]["pass"], 0);
+    for c in report_ts["cases"].as_array().unwrap() {
+        assert_eq!(
+            c["outcome"]["Indeterminate"]["cause"],
+            json!({"Defect": "InvariantBroken"})
+        );
+    }
+}
+
+#[test]
+fn concurrent_budget_allocation_is_deterministic_in_input_order() {
+    let trusted_root = TempDir::new().unwrap();
+    let repo_dir = trusted_root.path().join("cerno-concurrent-budget");
+    init_repo_at(&repo_dir, Some("git@github.com:Maru32768/cerno.git"));
+
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    git_ok(&repo_dir, &["add", "."]);
+    git_ok(&repo_dir, &["commit", "-m", "init"]);
+
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        "/// First.\npub fn f1() {}\n/// Second.\npub fn f2() {}\n/// Third.\npub fn f3() {}\n/// Fourth.\npub fn f4() {}\n",
+    )
+    .unwrap();
+    git_ok(&repo_dir, &["add", "src/lib.rs"]);
+
+    let cfg_dir = TempDir::new().unwrap();
+    let cfg_path = cfg_dir.path().join("authority.toml");
+    let root_esc = trusted_root.path().display().to_string().replace('\\', "/");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[[personal_workspaces]]
+root_dir = "{root_esc}"
+remote_host = "github.com"
+remote_owner = "Maru32768"
+provider = "gemini"
+model = "gemini-decision-1"
+paid_tier_confirmed = true
+max_requests = 1
+"#
+        ),
+    )
+    .unwrap();
+
+    let server = ScriptedServer::start(|_, _| {
+        (
+            "200 OK".into(),
+            gemini_two_rule_response("0.05", "0.05"),
+            Duration::from_millis(20),
+        )
+    });
+
+    let mut opts = CheckOptions::offline_defaults(CheckTarget::Staged, OutputFormat::Json);
+    opts.authority_config = Some(cfg_path);
+    opts.concurrency = 4;
+    opts.retries = 0;
+    opts.loopback_endpoint_override = Some(server.url.clone());
+
+    let exec = run_check_with_env(&repo_dir, &opts, &env_with_gemini_key());
+    assert_eq!(exec.status, ExitStatus::Incomplete);
+    assert_eq!(exec.diag, Some(DiagCode::BudgetLimitReached));
+    assert_eq!(server.request_count(), 1);
+
+    let report: Value = serde_json::from_str(exec.stdout.as_deref().unwrap()).unwrap();
+    for c in report["cases"].as_array().unwrap() {
+        if c["owner_symbol"] == "f1" {
+            assert_eq!(c["outcome"]["Judged"]["judgment"], "Pass");
+        } else {
+            assert_eq!(
+                c["outcome"]["Indeterminate"]["cause"],
+                json!({"Transient": "BudgetExhausted"})
+            );
+        }
+    }
+}
+
+#[test]
+fn base_mode_reads_worktree_policy_and_rejects_oversized_or_non_file_cerno_toml() {
+    let trusted_root = TempDir::new().unwrap();
+    let repo_dir = trusted_root.path().join("cerno-base-policy");
+    init_repo_at(&repo_dir, Some("git@github.com:Maru32768/cerno.git"));
+
+    fs::create_dir_all(repo_dir.join("src")).unwrap();
+    fs::create_dir_all(repo_dir.join("internal")).unwrap();
+    fs::write(repo_dir.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    git_ok(&repo_dir, &["add", "."]);
+    git_ok(&repo_dir, &["commit", "-m", "init"]);
+
+    // Unstaged worktree changes + worktree `cerno.toml` with trailing-slash directory deny pattern.
+    fs::write(
+        repo_dir.join("cerno.toml"),
+        "deny_paths = [\"internal/\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        "/// Safe.\npub fn ok_fn() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.join("internal/vault.rs"),
+        "/// Internal.\npub fn vault_fn() -> i32 { 2 }\n",
+    )
+    .unwrap();
+
+    let cfg_dir = TempDir::new().unwrap();
+    let cfg_path = cfg_dir.path().join("authority.toml");
+    write_personal_authority(&cfg_path, trusted_root.path(), "Maru32768");
+
+    let server = ScriptedServer::start(|_, _| {
+        (
+            "200 OK".into(),
+            gemini_two_rule_response("0.05", "0.05"),
+            Duration::ZERO,
+        )
+    });
+
+    let mut opts =
+        CheckOptions::offline_defaults(CheckTarget::Base("HEAD".to_string()), OutputFormat::Json);
+    opts.authority_config = Some(cfg_path);
+    opts.retries = 0;
+    opts.loopback_endpoint_override = Some(server.url.clone());
+
+    let exec = run_check_with_env(&repo_dir, &opts, &env_with_gemini_key());
+    assert_eq!(exec.status, ExitStatus::Ok);
+    assert_eq!(server.request_count(), 1);
+    let report: Value = serde_json::from_str(exec.stdout.as_deref().unwrap()).unwrap();
+    assert_eq!(report["case_tally"]["pass"], 2);
+    assert_eq!(report["case_tally"]["unjudgeable"], 2);
+
+    // Oversized `cerno.toml` (> 1 MiB) must fail as UsageOrConfig (Exit 2), not Internal (Exit 4).
+    fs::write(repo_dir.join("cerno.toml"), vec![b'#'; 1024 * 1024 + 16]).unwrap();
+    let oversized = run_check_with_env(&repo_dir, &opts, &env_with_gemini_key());
+    assert_eq!(oversized.status, ExitStatus::UsageOrConfig);
+    assert_eq!(oversized.diag, Some(DiagCode::ConfigInvalid));
+
+    // Directory in place of `cerno.toml` must fail as UsageOrConfig (Exit 2), not be ignored as None.
+    fs::remove_file(repo_dir.join("cerno.toml")).unwrap();
+    fs::create_dir(repo_dir.join("cerno.toml")).unwrap();
+    let non_file = run_check_with_env(&repo_dir, &opts, &env_with_gemini_key());
+    assert_eq!(non_file.status, ExitStatus::UsageOrConfig);
+    assert_eq!(non_file.diag, Some(DiagCode::ConfigInvalid));
 }

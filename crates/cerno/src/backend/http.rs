@@ -174,17 +174,16 @@ pub(crate) fn execute_json_post(
     let response = match req_builder.send(request.body()) {
         Ok(r) => r,
         Err(ureq::Error::Timeout(_)) => {
+            return Err(BackendCallError::Terminal {
+                cause: Cause::Transient(TransientCause::DeadlineExceeded),
+            });
+        }
+        Err(_) => {
             if Instant::now() >= deadline {
                 return Err(BackendCallError::Terminal {
                     cause: Cause::Transient(TransientCause::DeadlineExceeded),
                 });
             }
-            return Err(BackendCallError::Retryable {
-                cause: Cause::Transient(TransientCause::Unreachable),
-                request,
-            });
-        }
-        Err(_) => {
             return Err(BackendCallError::Retryable {
                 cause: Cause::Transient(TransientCause::Unreachable),
                 request,
@@ -208,11 +207,24 @@ pub(crate) fn execute_json_post(
         });
     }
 
-    let Ok(body_text) = response.into_body().read_to_string() else {
-        return Err(BackendCallError::Retryable {
-            cause: Cause::Transient(TransientCause::Unreachable),
-            request,
-        });
+    let body_text = match response.into_body().read_to_string() {
+        Ok(text) => text,
+        Err(ureq::Error::Timeout(_)) => {
+            return Err(BackendCallError::Terminal {
+                cause: Cause::Transient(TransientCause::DeadlineExceeded),
+            });
+        }
+        Err(_) => {
+            if Instant::now() >= deadline {
+                return Err(BackendCallError::Terminal {
+                    cause: Cause::Transient(TransientCause::DeadlineExceeded),
+                });
+            }
+            return Err(BackendCallError::Retryable {
+                cause: Cause::Transient(TransientCause::Unreachable),
+                request,
+            });
+        }
     };
 
     Ok((expected_qids, body_text))
@@ -245,10 +257,18 @@ pub(crate) fn parse_noul_answers(
                 cause: Cause::Defect(DefectCause::InvariantBroken),
             });
         };
-        if ans.qtype.as_deref() == Some("refusal") {
-            return Err(BackendCallError::Terminal {
-                cause: Cause::Unjudgeable(UnjudgeableReason::ProviderDeclined),
-            });
+        match ans.qtype.as_deref() {
+            Some("refusal") => {
+                return Err(BackendCallError::Terminal {
+                    cause: Cause::Unjudgeable(UnjudgeableReason::ProviderDeclined),
+                });
+            }
+            Some("noul") => {}
+            _ => {
+                return Err(BackendCallError::Terminal {
+                    cause: Cause::Defect(DefectCause::InvariantBroken),
+                });
+            }
         }
         let Some(raw_val) = &ans.noul else {
             return Err(BackendCallError::Terminal {

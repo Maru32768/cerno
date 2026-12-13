@@ -390,6 +390,7 @@ pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> 
             | GitError::InvalidRevision
             | GitError::MergeConflict
             | GitError::InvalidPath
+            | GitError::InvalidConfigFile
             | GitError::BareRepository,
         ) => {
             return CheckExecution {

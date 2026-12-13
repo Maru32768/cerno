@@ -46,6 +46,11 @@ fn init_repo() -> TempDir {
 fn run_cerno(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cerno"))
         .current_dir(dir)
+        // Isolate offline E2E tests from any developer `~/.config/cerno/authority.toml` or API keys.
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("TYPESAFE_API_KEY")
         .args(args)
         .output()
         .expect("cerno binary should execute")

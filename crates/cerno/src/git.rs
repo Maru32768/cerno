@@ -24,6 +24,8 @@ pub enum GitError {
     MergeConflict,
     #[error("changed Git path is not a valid UTF-8 repository-relative path")]
     InvalidPath,
+    #[error("repository policy or resolution file is invalid or exceeds size limit")]
+    InvalidConfigFile,
     #[error("failed to inspect Git repository state")]
     RepositoryReadFailed,
     #[error("repository has no working tree")]
@@ -165,20 +167,21 @@ fn read_worktree_file_capped(path: &Path) -> Result<WorktreeRead, GitError> {
     Ok(WorktreeRead::Content(bytes))
 }
 
-fn read_raw_blob_for_ledger(
-    repo: &gix::Repository,
-    id: gix::ObjectId,
-) -> Result<Vec<u8>, GitError> {
+fn read_config_blob(repo: &gix::Repository, id: gix::ObjectId) -> Result<Vec<u8>, GitError> {
     let header = repo
         .find_header(id)
         .map_err(|_| GitError::RepositoryReadFailed)?;
     if usize::try_from(header.size()).unwrap_or(usize::MAX) > MAX_FILE_BYTES {
-        return Err(GitError::RepositoryReadFailed);
+        return Err(GitError::InvalidConfigFile);
     }
     let obj = repo
         .find_object(id)
         .map_err(|_| GitError::RepositoryReadFailed)?;
-    Ok(obj.detach().data)
+    let data = obj.detach().data;
+    if data.len() > MAX_FILE_BYTES {
+        return Err(GitError::InvalidConfigFile);
+    }
+    Ok(data)
 }
 
 fn load_index_entries(
@@ -207,13 +210,16 @@ fn read_optional_worktree_small_file(path: &Path) -> Result<Option<Vec<u8>>, Git
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => {
             if usize::try_from(m.len()).unwrap_or(usize::MAX) > MAX_FILE_BYTES {
-                return Err(GitError::RepositoryReadFailed);
+                return Err(GitError::InvalidConfigFile);
             }
-            Ok(Some(
-                fs::read(path).map_err(|_| GitError::RepositoryReadFailed)?,
-            ))
+            let bytes = fs::read(path).map_err(|_| GitError::RepositoryReadFailed)?;
+            if bytes.len() > MAX_FILE_BYTES {
+                return Err(GitError::InvalidConfigFile);
+            }
+            Ok(Some(bytes))
         }
-        Ok(_) => Ok(None),
+        // Reject symlinks, directories, and special files rather than silently dropping policy/ledger.
+        Ok(_) => Err(GitError::InvalidConfigFile),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(GitError::RepositoryReadFailed),
     }
@@ -241,21 +247,20 @@ pub fn collect_staged(cwd: &Path) -> Result<GitSnapshot, GitError> {
 
     let after_map = load_index_entries(&repo)?;
 
-    let resolutions_bytes = if let Some((oid, mode)) =
-        after_map.get(RESOLUTIONS_REL_PATH.as_bytes())
-        && matches!(*mode, IndexMode::FILE | IndexMode::FILE_EXECUTABLE)
-    {
-        Some(read_raw_blob_for_ledger(&repo, *oid)?)
-    } else {
-        None
+    let resolutions_bytes = match after_map.get(RESOLUTIONS_REL_PATH.as_bytes()) {
+        Some((oid, mode)) if matches!(*mode, IndexMode::FILE | IndexMode::FILE_EXECUTABLE) => {
+            Some(read_config_blob(&repo, *oid)?)
+        }
+        Some(_) => return Err(GitError::InvalidConfigFile),
+        None => None,
     };
 
-    let policy_bytes = if let Some((oid, mode)) = after_map.get(POLICY_REL_PATH.as_bytes())
-        && matches!(*mode, IndexMode::FILE | IndexMode::FILE_EXECUTABLE)
-    {
-        Some(read_raw_blob_for_ledger(&repo, *oid)?)
-    } else {
-        None
+    let policy_bytes = match after_map.get(POLICY_REL_PATH.as_bytes()) {
+        Some((oid, mode)) if matches!(*mode, IndexMode::FILE | IndexMode::FILE_EXECUTABLE) => {
+            Some(read_config_blob(&repo, *oid)?)
+        }
+        Some(_) => return Err(GitError::InvalidConfigFile),
+        None => None,
     };
 
     let mut changed_files = Vec::new();

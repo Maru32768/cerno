@@ -119,6 +119,7 @@ impl SystemOneAdapter {
                 cause: Cause::Defect(DefectCause::InvariantBroken),
             });
         }
+        let expected_model = request.grant().model().as_str().to_string();
         let bearer = self
             .api_key
             .as_ref()
@@ -130,6 +131,20 @@ impl SystemOneAdapter {
             serde_json::from_str(&body_text).map_err(|_| BackendCallError::Terminal {
                 cause: Cause::Defect(DefectCause::InvariantBroken),
             })?;
+        // Reject silent model drift or missing model pin on TypeSafe responses before scoring.
+        match (self.provider, parsed.model.as_deref()) {
+            (ProviderKind::TypeSafe, None) => {
+                return Err(BackendCallError::Terminal {
+                    cause: Cause::Defect(DefectCause::InvariantBroken),
+                });
+            }
+            (_, Some(reported)) if reported != expected_model => {
+                return Err(BackendCallError::Terminal {
+                    cause: Cause::Defect(DefectCause::InvariantBroken),
+                });
+            }
+            _ => {}
+        }
         let input_tokens = parsed.usage.map_or(0, |u| u.input_tokens);
         parse_noul_answers(
             parsed.answers,
