@@ -70,7 +70,7 @@ fn spawn_one_shot_server(
         );
         stream.write_all(resp.as_bytes()).expect("write response");
         stream.flush().expect("flush response");
-        if stream.shutdown(std::net::Shutdown::Write).is_err() {}
+        drop(stream.shutdown(std::net::Shutdown::Write));
         req_text
     });
     (format!("http://{addr}/endpoint"), handle)
