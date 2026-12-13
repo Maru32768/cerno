@@ -20,7 +20,7 @@ use cerno_eval::v3::{
 };
 use cerno_eval::v4::{
     BOOTSTRAP_RESAMPLES, CompareTestInputs, JevLintCaseRecord, TestDatasetCase,
-    calibrate_jevlind_strict_mondrian, compare_frozen_test,
+    calibrate_jev_lint_strict_mondrian, compare_frozen_test,
 };
 use cerno_eval::{EvalLabel, evaluate_replay, load_jsonl};
 use cerno_kernel::authority::{ProviderKind, Restrictions, VerifiedRepoTrust};
@@ -877,7 +877,7 @@ fn run() -> ExitStatus {
                 emit_diag(DiagCode::ConfigInvalid);
                 return ExitStatus::UsageOrConfig;
             };
-            let Ok(cutoff_ppm) = calibrate_jevlind_strict_mondrian(&cases, &recs, alpha_clean)
+            let Ok(cutoff_ppm) = calibrate_jev_lint_strict_mondrian(&cases, &recs, alpha_clean)
             else {
                 emit_diag(DiagCode::CalibrationBandInvalid);
                 return ExitStatus::UsageOrConfig;

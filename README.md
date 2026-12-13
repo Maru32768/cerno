@@ -20,8 +20,8 @@ cerno --version
 `cerno` runs offline by default and never sends source code externally without explicit out-of-repo user authorization.
 
 ```bash
-# Inspect active configuration and trust status (offline, exit 0)
-cerno info --json
+# Inspect built-in offline defaults and runtime metadata as JSON (offline, exit 0)
+cerno info
 
 # Check staged changes offline (exit 0 when no comments changed; exit 3 when System 1 is required)
 cerno check --staged --format human

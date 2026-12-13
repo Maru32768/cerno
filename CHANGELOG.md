@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Pure deterministic kernel (`cerno-kernel`)**: `#![no_std]` + `alloc` core (`x86_64-unknown-none` verified) owning integer ppm `Score`, startup-validated `GateBand`, `evaluate_gate`, orthogonal `Severity` x `Judgment` (`Flag` / `Pass` / `Escalate`) x `Cause`, blind `ReviewPacket`, `ResolutionRecord`, 2-level accounting (`CommentTally` / `CaseTally`), static `DiagCode`, monotonic `Authority`, and `EvalRecord`.
 - **AST extraction & change attribution (`cerno-extract`)**: Full `tree-sitter` enumeration for Rust and TypeScript/TSX with attribute-transparent doc attachment, enclosing symbol inheritance for statement comments, before/after AST comparison closing L1/L2/L3/L4 coverage gaps, and 40/40 (100%) 2-language anchoring accuracy.
 - **Offline-default CLI (`cerno`)**:
-  - `cerno check` (`--staged`, `--base <ref>`, `--format json|human|sarif`, `--output`, `--blind-packets`, `--offline`, `--provider`, `--model`) with worktree immutability and pure `gix` index blob reading.
+  - `cerno check` (`--staged`, `--base <ref>`, `--format json|human|sarif`, `--output`, `--blind-packets`, `--offline`, `--provider`) with worktree immutability and pure `gix` index blob reading.
   - `cerno resolve` (`--from-packet`, `--packet-index`, `--kind`, `--reviewer`, `--rationale`, `--evidence`) with `implementer` rejection, lock-protected atomic ledger replacement, idempotency, and conflict detection.
   - `cerno info` for deterministic trust and configuration inspection.
   - Out-of-repo `~/.config/cerno/authority.toml` trust boundary with monotonic repo-level narrowing (`cerno.toml`), secret redaction, fixed provider hosts, and local loopback `/v1/systemone` support.

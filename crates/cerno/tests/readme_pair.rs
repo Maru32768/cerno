@@ -113,5 +113,11 @@ fn readme_en_and_ja_preserve_exact_structural_parity_and_avoid_glossary_banned_t
             !body.contains("Verdict"),
             "{name} must not use avoided term 'Verdict'"
         );
+        for token in body.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            assert!(
+                token != "KILL" && token != "KEEP",
+                "{name} must not use avoided judgment label '{token}'"
+            );
+        }
     }
 }

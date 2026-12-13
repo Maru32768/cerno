@@ -13,9 +13,13 @@
     "fp": 5,
     "fn_count": 37,
     "tn": 995,
+    "failed_defect": 0,
+    "failed_clean": 0,
     "escalated_defect": 7,
     "escalated_clean": 0,
     "indeterminate": 0,
+    "scored_defects": 200,
+    "scored_clean": 1000,
     "silent_unmatched_defect": 0,
     "silent_unmatched_clean": 0,
     "recall": 0.815,
@@ -47,6 +51,8 @@
         "fp": 5,
         "fn_count": 6,
         "tn": 95,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -58,6 +64,8 @@
         "fp": 0,
         "fn_count": 20,
         "tn": 150,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -69,6 +77,8 @@
         "fp": 0,
         "fn_count": 6,
         "tn": 525,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -80,6 +90,8 @@
         "fp": 0,
         "fn_count": 0,
         "tn": 150,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -91,6 +103,8 @@
         "fp": 0,
         "fn_count": 5,
         "tn": 75,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       }
@@ -105,9 +119,13 @@
     "fp": 0,
     "fn_count": 21,
     "tn": 1000,
+    "failed_defect": 0,
+    "failed_clean": 0,
     "escalated_defect": 11,
     "escalated_clean": 6,
     "indeterminate": 0,
+    "scored_defects": 200,
+    "scored_clean": 1000,
     "silent_unmatched_defect": 0,
     "silent_unmatched_clean": 0,
     "recall": 0.895,
@@ -139,6 +157,8 @@
         "fp": 0,
         "fn_count": 9,
         "tn": 100,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -150,6 +170,8 @@
         "fp": 0,
         "fn_count": 10,
         "tn": 150,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -161,6 +183,8 @@
         "fp": 0,
         "fn_count": 0,
         "tn": 525,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -172,6 +196,8 @@
         "fp": 0,
         "fn_count": 2,
         "tn": 150,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -183,6 +209,8 @@
         "fp": 0,
         "fn_count": 0,
         "tn": 75,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       }
@@ -197,9 +225,13 @@
     "fp": 55,
     "fn_count": 24,
     "tn": 945,
+    "failed_defect": 0,
+    "failed_clean": 0,
     "escalated_defect": 0,
     "escalated_clean": 0,
     "indeterminate": 0,
+    "scored_defects": 200,
+    "scored_clean": 1000,
     "silent_unmatched_defect": 20,
     "silent_unmatched_clean": 100,
     "recall": 0.88,
@@ -231,6 +263,8 @@
         "fp": 0,
         "fn_count": 20,
         "tn": 100,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 20,
         "silent_unmatched_clean": 100
       },
@@ -242,6 +276,8 @@
         "fp": 0,
         "fn_count": 4,
         "tn": 150,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -253,6 +289,8 @@
         "fp": 49,
         "fn_count": 0,
         "tn": 476,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -264,6 +302,8 @@
         "fp": 6,
         "fn_count": 0,
         "tn": 144,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -275,6 +315,8 @@
         "fp": 0,
         "fn_count": 0,
         "tn": 75,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       }
@@ -289,9 +331,13 @@
     "fp": 0,
     "fn_count": 44,
     "tn": 1000,
+    "failed_defect": 0,
+    "failed_clean": 0,
     "escalated_defect": 0,
     "escalated_clean": 0,
     "indeterminate": 0,
+    "scored_defects": 200,
+    "scored_clean": 1000,
     "silent_unmatched_defect": 20,
     "silent_unmatched_clean": 100,
     "recall": 0.78,
@@ -323,6 +369,8 @@
         "fp": 0,
         "fn_count": 20,
         "tn": 100,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 20,
         "silent_unmatched_clean": 100
       },
@@ -334,6 +382,8 @@
         "fp": 0,
         "fn_count": 20,
         "tn": 150,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -345,6 +395,8 @@
         "fp": 0,
         "fn_count": 4,
         "tn": 525,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -356,6 +408,8 @@
         "fp": 0,
         "fn_count": 0,
         "tn": 150,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       },
@@ -367,6 +421,8 @@
         "fp": 0,
         "fn_count": 0,
         "tn": 75,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       }
@@ -387,15 +443,15 @@
     "clean_both_fp": 0,
     "mcnemar_defect_p": 0.05958388801809618,
     "mcnemar_clean_p": 1.0382663478969303e-11,
-    "recall_diff": -0.06500000000000006,
+    "recall_diff": -0.065,
     "recall_diff_ci_95": {
       "lower": -0.125,
-      "upper": -0.0050000000000000044
+      "upper": -0.005
     },
     "fpr_diff": -0.05,
     "fpr_diff_ci_95": {
       "lower": -0.071,
-      "upper": -0.030000000000000002
+      "upper": -0.03
     },
     "fpr_non_inferior": true,
     "recall_superior": false
@@ -415,10 +471,10 @@
     "clean_both_fp": 0,
     "mcnemar_defect_p": 0.24778856337070515,
     "mcnemar_clean_p": 0.0625,
-    "recall_diff": 0.03499999999999992,
+    "recall_diff": 0.035,
     "recall_diff_ci_95": {
-      "lower": -0.015000000000000013,
-      "upper": 0.08499999999999996
+      "lower": -0.015,
+      "upper": 0.085
     },
     "fpr_diff": 0.005,
     "fpr_diff_ci_95": {
@@ -443,10 +499,10 @@
     "clean_both_fp": 0,
     "mcnemar_defect_p": 0.6900379657745366,
     "mcnemar_clean_p": 5.551115123125805e-17,
-    "recall_diff": 0.015000000000000013,
+    "recall_diff": 0.015,
     "recall_diff_ci_95": {
-      "lower": -0.03500000000000003,
-      "upper": 0.06500000000000006
+      "lower": -0.035,
+      "upper": 0.065
     },
     "fpr_diff": -0.055,
     "fpr_diff_ci_95": {
@@ -471,10 +527,10 @@
     "clean_both_fp": 0,
     "mcnemar_defect_p": 5.647540092468257e-6,
     "mcnemar_clean_p": 1.0,
-    "recall_diff": 0.11499999999999999,
+    "recall_diff": 0.115,
     "recall_diff_ci_95": {
-      "lower": 0.06500000000000006,
-      "upper": 0.16500000000000004
+      "lower": 0.065,
+      "upper": 0.165
     },
     "fpr_diff": 0.0,
     "fpr_diff_ci_95": {
@@ -484,8 +540,10 @@
     "fpr_non_inferior": true,
     "recall_superior": true
   },
-  "h1_verdict": {
+  "h1_outcome": {
+    "preregistered_protocol_met": true,
     "cerno_fpr_within_cap": true,
+    "zero_indeterminate": true,
     "vs_shipped_fpr_non_inferior": true,
     "vs_shipped_recall_superior": false,
     "vs_recal_fpr_non_inferior": true,
@@ -502,9 +560,13 @@
     "fp": 5,
     "fn_count": 3,
     "tn": 95,
+    "failed_defect": 0,
+    "failed_clean": 0,
     "escalated_defect": 0,
     "escalated_clean": 0,
     "indeterminate": 0,
+    "scored_defects": 40,
+    "scored_clean": 100,
     "silent_unmatched_defect": 0,
     "silent_unmatched_clean": 0,
     "recall": 0.925,
@@ -536,6 +598,8 @@
         "fp": 5,
         "fn_count": 3,
         "tn": 95,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       }
@@ -550,9 +614,13 @@
     "fp": 0,
     "fn_count": 0,
     "tn": 100,
+    "failed_defect": 0,
+    "failed_clean": 0,
     "escalated_defect": 0,
     "escalated_clean": 0,
     "indeterminate": 0,
+    "scored_defects": 40,
+    "scored_clean": 100,
     "silent_unmatched_defect": 0,
     "silent_unmatched_clean": 0,
     "recall": 1.0,
@@ -584,6 +652,8 @@
         "fp": 0,
         "fn_count": 0,
         "tn": 100,
+        "failed_defect": 0,
+        "failed_clean": 0,
         "silent_unmatched_defect": 0,
         "silent_unmatched_clean": 0
       }

@@ -19,8 +19,40 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate-tag:
+    name: Validate Release Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Validate release tag format and existence
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
+          # Confirm the tag actually exists as a git tag on this repository (never a branch).
+          gh api "repos/${REPO}/git/ref/tags/${TAG}" >/dev/null
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.target }})
+    needs: validate-tag
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -40,20 +72,9 @@ jobs:
             archive: zip
             bin: cerno.exe
     steps:
-      - name: Resolve release tag
-        id: tag
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.tag.outputs.tag }}
+          ref: refs/tags/${{ needs.validate-tag.outputs.tag }}
 
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
 
@@ -63,75 +84,84 @@ jobs:
 
       - name: Build release binary
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.target }}" -p cerno
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET" -p cerno
 
       - name: Verify Windows binary has zero MSVC CRT DLL dependencies
         if: matrix.os == 'windows-latest'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
+          $ErrorActionPreference = "Stop"
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vcPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vcPath) {
+            throw "vswhere failed to locate Visual Studio VC Tools"
+          }
           $dumpbin = Get-ChildItem -Path "$vcPath\VC\Tools\MSVC" -Recurse -Filter "dumpbin.exe" |
             Where-Object { $_.FullName -like "*Hostx64\x64\dumpbin.exe" } |
             Select-Object -First 1 -ExpandProperty FullName
           if (-not $dumpbin) {
             throw "dumpbin.exe not found under Visual Studio installation"
           }
-          $deps = & $dumpbin /dependents "target/${{ matrix.target }}/release/cerno.exe" | Out-String
+          $deps = & $dumpbin /dependents "target/$env:TARGET/release/cerno.exe" | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "dumpbin exited with code $LASTEXITCODE"
+          }
           Write-Host $deps
-          if ($deps -match "VCRUNTIME140" -or $deps -match "api-ms-win-crt-") {
-            throw "Found forbidden dynamic MSVC CRT dependency in release cerno.exe"
+          if ($deps -notmatch "Image has the following dependencies") {
+            throw "Unexpected dumpbin output: dependency table missing"
+          }
+          if ($deps -match "(?i)(VCRUNTIME140|MSVCP140|ucrtbase|api-ms-win-crt-)") {
+            throw "Found forbidden dynamic MSVC/UCRT dependency in release cerno.exe"
           }
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          TAG: ${{ needs.validate-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          NAME="cerno-${TAG}-${{ matrix.target }}"
-          mkdir -p "dist/${NAME}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${NAME}/"
-          cp LICENSE THIRD_PARTY_NOTICES.md README.md "dist/${NAME}/"
-          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          set -euo pipefail
+          NAME="cerno-${TAG}-${TARGET}"
+          mkdir -p "dist/stage/${NAME}" "dist/out"
+          cp "target/${TARGET}/release/${BIN}" "dist/stage/${NAME}/"
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md "dist/stage/${NAME}/"
+          tar -C dist/stage -czf "dist/out/${NAME}.tar.gz" "${NAME}"
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          TAG: ${{ needs.validate-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
         run: |
-          $tag = "${{ steps.tag.outputs.tag }}"
-          $name = "cerno-$tag-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$name/"
-          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md "dist/$name/"
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip" -Force
+          $ErrorActionPreference = "Stop"
+          $name = "cerno-$env:TAG-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path "dist/stage/$name", "dist/out" | Out-Null
+          Copy-Item "target/$env:TARGET/release/$env:BIN" "dist/stage/$name/"
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md "dist/stage/$name/"
+          Compress-Archive -Path "dist/stage/$name" -DestinationPath "dist/out/$name.zip" -Force
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ matrix.target }}
-          path: dist/cerno-*.*
+          path: dist/out/cerno-*.${{ matrix.archive }}
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [validate-tag, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
-    outputs:
-      tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - name: Resolve release tag
-        id: tag
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
@@ -140,28 +170,38 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: |
+          set -euo pipefail
           cd release-assets
-          sha256sum cerno-* > SHA256SUMS.txt
+          shopt -s nullglob
+          FILES=(cerno-*.tar.gz cerno-*.zip)
+          if [ "${#FILES[@]}" -ne 3 ]; then
+            echo "Expected 3 release archives, found ${#FILES[@]}" >&2
+            ls -la >&2
+            exit 1
+          fi
+          sha256sum "${FILES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate-tag.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "$REPO"
           else
             gh release create "$TAG" release-assets/* \
-              --repo "${{ github.repository }}" \
+              --repo "$REPO" \
               --title "$TAG" \
               --generate-notes
           fi
 
   smoke:
     name: Clean Runner Smoke (${{ matrix.os }})
-    needs: publish
+    needs: [validate-tag, publish]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
@@ -180,12 +220,12 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.publish.outputs.tag }}
+          TAG: ${{ needs.validate-tag.outputs.tag }}
         run: |
           set -euo pipefail
           mise use -g "github:Maru32768/cerno@${TAG}"
           mise exec "github:Maru32768/cerno@${TAG}" -- cerno --version
-          mise exec "github:Maru32768/cerno@${TAG}" -- cerno info --json
+          mise exec "github:Maru32768/cerno@${TAG}" -- cerno info
 
           TMPDIR="$(mktemp -d)"
           cd "$TMPDIR"
@@ -215,32 +255,41 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.publish.outputs.tag }}
+          TAG: ${{ needs.validate-tag.outputs.tag }}
         run: |
           $ErrorActionPreference = "Stop"
+          function Invoke-Checked {
+            param([string]$Label, [scriptblock]$Cmd)
+            & $Cmd
+            if ($LASTEXITCODE -ne 0) {
+              throw "$Label failed with exit code $LASTEXITCODE"
+            }
+          }
+
           $spec = "github:Maru32768/cerno@$env:TAG"
-          mise use -g $spec
-          mise exec $spec -- cerno --version
-          mise exec $spec -- cerno info --json
+          Invoke-Checked "mise use" { mise use -g $spec }
+          Invoke-Checked "cerno --version" { mise exec $spec -- cerno --version }
+          Invoke-Checked "cerno info" { mise exec $spec -- cerno info }
 
           $tmp = Join-Path $env:RUNNER_TEMP "cerno-smoke"
           New-Item -ItemType Directory -Force -Path "$tmp\src" | Out-Null
           Set-Location $tmp
-          git init -q
-          git config user.email "smoke@example.com"
-          git config user.name "Smoke"
+          Invoke-Checked "git init" { git init -q }
+          Invoke-Checked "git config email" { git config user.email "smoke@example.com" }
+          Invoke-Checked "git config name" { git config user.name "Smoke" }
           Set-Content -Path "src\lib.rs" -Value "pub fn a() {}"
-          git add .
-          git commit -qm "init"
+          Invoke-Checked "git add" { git add . }
+          Invoke-Checked "git commit" { git commit -qm "init" }
 
-          mise exec $spec -- cerno check --staged --format json
-          if ($LASTEXITCODE -ne 0) { throw "expected exit 0 on empty staged diff, got $LASTEXITCODE" }
+          Invoke-Checked "cerno check empty staged" { mise exec $spec -- cerno check --staged --format json }
 
           Set-Content -Path "src\lib.rs" -Value "/// Returns true.`npub fn a() -> bool { true }"
-          git add src\lib.rs
+          Invoke-Checked "git add comment" { git add src\lib.rs }
+
           $ErrorActionPreference = "Continue"
           $stderr = & mise exec $spec -- cerno check --staged --format json 2>&1 1>$null | Out-String
           $rc = $LASTEXITCODE
           $ErrorActionPreference = "Stop"
           if ($rc -ne 3) { throw "expected exit 3 on offline staged comment, got $rc" }
           if ($stderr -notmatch "cerno\[E300\]") { throw "expected cerno[E300] on stderr, got: $stderr" }
+          exit 0
