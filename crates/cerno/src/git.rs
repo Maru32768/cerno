@@ -12,6 +12,7 @@ use thiserror::Error;
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 pub const RESOLUTIONS_REL_PATH: &str = ".cerno/resolutions.jsonl";
+pub const POLICY_REL_PATH: &str = "cerno.toml";
 
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -49,8 +50,10 @@ pub struct ChangedFile {
 #[derive(Clone, Debug)]
 pub struct GitSnapshot {
     pub repo_root: PathBuf,
+    pub origin_remote_url: Option<String>,
     pub changed_files: Vec<ChangedFile>,
     pub resolutions_bytes: Option<Vec<u8>>,
+    pub policy_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -195,6 +198,27 @@ fn load_index_entries(
     Ok(map)
 }
 
+fn read_origin_remote_url(repo: &gix::Repository) -> Option<String> {
+    let val = repo.config_snapshot().string("remote.origin.url")?;
+    std::str::from_utf8(val.as_ref()).ok().map(str::to_string)
+}
+
+fn read_optional_worktree_small_file(path: &Path) -> Result<Option<Vec<u8>>, GitError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => {
+            if usize::try_from(m.len()).unwrap_or(usize::MAX) > MAX_FILE_BYTES {
+                return Err(GitError::RepositoryReadFailed);
+            }
+            Ok(Some(
+                fs::read(path).map_err(|_| GitError::RepositoryReadFailed)?,
+            ))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(GitError::RepositoryReadFailed),
+    }
+}
+
 /// Collects staged changes (`HEAD` tree vs Git index) strictly from Git index blob objects.
 /// Never reads working tree source files, preventing partial-staging drift.
 pub fn collect_staged(cwd: &Path) -> Result<GitSnapshot, GitError> {
@@ -203,6 +227,7 @@ pub fn collect_staged(cwd: &Path) -> Result<GitSnapshot, GitError> {
         .workdir()
         .ok_or(GitError::BareRepository)?
         .to_path_buf();
+    let origin_remote_url = read_origin_remote_url(&repo);
 
     let head = repo.head().map_err(|_| GitError::RepositoryReadFailed)?;
     let before_map = if head.is_unborn() {
@@ -218,6 +243,14 @@ pub fn collect_staged(cwd: &Path) -> Result<GitSnapshot, GitError> {
 
     let resolutions_bytes = if let Some((oid, mode)) =
         after_map.get(RESOLUTIONS_REL_PATH.as_bytes())
+        && matches!(*mode, IndexMode::FILE | IndexMode::FILE_EXECUTABLE)
+    {
+        Some(read_raw_blob_for_ledger(&repo, *oid)?)
+    } else {
+        None
+    };
+
+    let policy_bytes = if let Some((oid, mode)) = after_map.get(POLICY_REL_PATH.as_bytes())
         && matches!(*mode, IndexMode::FILE | IndexMode::FILE_EXECUTABLE)
     {
         Some(read_raw_blob_for_ledger(&repo, *oid)?)
@@ -274,8 +307,10 @@ pub fn collect_staged(cwd: &Path) -> Result<GitSnapshot, GitError> {
 
     Ok(GitSnapshot {
         repo_root,
+        origin_remote_url,
         changed_files,
         resolutions_bytes,
+        policy_bytes,
     })
 }
 
@@ -287,6 +322,7 @@ pub fn collect_base(cwd: &Path, rev: &str) -> Result<GitSnapshot, GitError> {
         .workdir()
         .ok_or(GitError::BareRepository)?
         .to_path_buf();
+    let origin_remote_url = read_origin_remote_url(&repo);
 
     let rev_obj = repo
         .rev_parse_single(rev)
@@ -346,17 +382,9 @@ pub fn collect_base(cwd: &Path, rev: &str) -> Result<GitSnapshot, GitError> {
     }
 
     let ledger_path = repo_root.join(RESOLUTIONS_REL_PATH);
-    let resolutions_bytes = match fs::symlink_metadata(&ledger_path) {
-        Ok(m) if m.file_type().is_file() => {
-            if usize::try_from(m.len()).unwrap_or(usize::MAX) > MAX_FILE_BYTES {
-                return Err(GitError::RepositoryReadFailed);
-            }
-            Some(fs::read(&ledger_path).map_err(|_| GitError::RepositoryReadFailed)?)
-        }
-        Ok(_) => None,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return Err(GitError::RepositoryReadFailed),
-    };
+    let resolutions_bytes = read_optional_worktree_small_file(&ledger_path)?;
+    let policy_path = repo_root.join(POLICY_REL_PATH);
+    let policy_bytes = read_optional_worktree_small_file(&policy_path)?;
 
     let mut all_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
     for k in index_map.keys() {
@@ -433,7 +461,9 @@ pub fn collect_base(cwd: &Path, rev: &str) -> Result<GitSnapshot, GitError> {
 
     Ok(GitSnapshot {
         repo_root,
+        origin_remote_url,
         changed_files,
         resolutions_bytes,
+        policy_bytes,
     })
 }

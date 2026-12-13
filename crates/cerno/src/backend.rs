@@ -40,6 +40,11 @@ pub enum BackendCallError {
     Terminal { cause: Cause },
 }
 
+/// Validates an HTTP loopback endpoint using strict `http::Uri` parsing (no userinfo, port required).
+pub fn is_valid_loopback_endpoint(url: &str) -> bool {
+    http::is_loopback_http_url(url)
+}
+
 /// Only active Seam in MVP (O4: no speculative cache/store traits).
 pub trait DecisionBackend: Send + Sync {
     fn kind(&self) -> ProviderKind;

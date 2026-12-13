@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use cerno_kernel::authority::ProviderKind;
 use cerno_kernel::exit::UnjudgeablePolicy;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -32,6 +33,13 @@ pub enum CliOnUnjudgeable {
     Fail,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliProvider {
+    Gemini,
+    Typesafe,
+    Local,
+}
+
 #[derive(Debug, Args)]
 #[command(group(
     clap::ArgGroup::new("diff_target")
@@ -60,9 +68,29 @@ pub struct CheckArgs {
     #[arg(long, value_enum, default_value_t = CliOnUnjudgeable::Report)]
     pub on_unjudgeable: CliOnUnjudgeable,
 
-    /// Force offline mode (never authorize external egress).
+    /// Force offline mode (never authorize external or local egress).
     #[arg(long)]
     pub offline: bool,
+
+    /// Out-of-repo user authority TOML path (defaults to `~/.config/cerno/authority.toml`).
+    #[arg(long, value_name = "PATH")]
+    pub authority_config: Option<PathBuf>,
+
+    /// Narrow provider selection among already-authorized grants in `authority.toml`.
+    #[arg(long, value_enum)]
+    pub provider: Option<CliProvider>,
+
+    /// Worker concurrency for live System 1 calls (clamped to 1..=16).
+    #[arg(long, default_value_t = 4)]
+    pub concurrency: usize,
+
+    /// Retry count for retryable transient errors (clamped to 0..=3).
+    #[arg(long, default_value_t = 1)]
+    pub retries: u32,
+
+    /// Overall deadline for live System 1 evaluation in milliseconds.
+    #[arg(long, default_value_t = 30_000)]
+    pub deadline_ms: u64,
 }
 
 impl CheckArgs {
@@ -80,12 +108,23 @@ impl CheckArgs {
             CliOnUnjudgeable::Report => UnjudgeablePolicy::ReportOnly,
             CliOnUnjudgeable::Fail => UnjudgeablePolicy::Fail,
         };
+        let provider = self.provider.map(|p| match p {
+            CliProvider::Gemini => ProviderKind::Gemini,
+            CliProvider::Typesafe => ProviderKind::TypeSafe,
+            CliProvider::Local => ProviderKind::LocalSystemOne,
+        });
         Some(CheckOptions {
             target,
             format,
             blind_packets: self.blind_packets,
             on_unjudgeable,
             offline: self.offline,
+            authority_config: self.authority_config,
+            provider,
+            concurrency: self.concurrency,
+            retries: self.retries,
+            deadline_ms: self.deadline_ms,
+            loopback_endpoint_override: None,
         })
     }
 }

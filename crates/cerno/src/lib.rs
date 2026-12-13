@@ -4,4 +4,7 @@ pub mod cli;
 pub mod git;
 pub mod ledger;
 pub mod output;
+pub mod policy;
 pub mod rules;
+pub mod runner;
+pub mod trust;

@@ -1,18 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use cerno_extract::{
     CommentSubject, ExtractError, detect_language, extract_file, select_changed_subjects,
 };
-use cerno_kernel::authority::{
-    Authority, BudgetState, ModelGrant, ProviderKind, Restrictions, TrustBoundary,
-};
+use cerno_kernel::authority::{BudgetState, ModelGrant, ProviderKind, Restrictions, TrustBoundary};
 use cerno_kernel::diag::DiagCode;
 use cerno_kernel::exit::{ExitStatus, UnjudgeablePolicy, exit_of};
 use cerno_kernel::gate::{
-    Cause, DefectCause, RiskFeature, TransientCause, UnitOutcome, UnjudgeableReason,
+    Cause, DefectCause, Judgment, RiskFeature, TransientCause, UnitOutcome, UnjudgeableReason,
+    evaluate_gate,
 };
 use cerno_kernel::hygiene::{
     compute_premise_digest, contains_suspected_secret, extract_risk_features, is_denied_secret_path,
@@ -26,10 +26,19 @@ use crate::git::{
     ChangedFilePayload, GitError, RESOLUTIONS_REL_PATH, collect_base, collect_staged,
 };
 use crate::ledger::ResolutionLedger;
+use crate::policy::RepoPolicy;
 use crate::rules::{RuleSpec, builtin_comment_rules};
+use crate::runner::{
+    LiveExecutionParams, RunMetrics, RunnerError, RuntimeEnv, SubjectScoresResult, SubjectWorkItem,
+    execute_live_batch,
+};
+use crate::trust::resolve_user_trust;
 
 const REDACTED_SNIPPET: &str =
     "[REDACTED: suspected secret or denied path; inspect locally without external egress]";
+const DEFAULT_CONCURRENCY: usize = 4;
+const DEFAULT_DEADLINE_MS: u64 = 30_000;
+const DEFAULT_RETRIES: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckTarget {
@@ -50,6 +59,31 @@ pub struct CheckOptions {
     pub blind_packets: Option<PathBuf>,
     pub on_unjudgeable: UnjudgeablePolicy,
     pub offline: bool,
+    pub authority_config: Option<PathBuf>,
+    pub provider: Option<ProviderKind>,
+    pub concurrency: usize,
+    pub retries: u32,
+    pub deadline_ms: u64,
+    /// Library-only loopback endpoint override for offline mock-HTTP tests (never a CLI flag).
+    pub loopback_endpoint_override: Option<String>,
+}
+
+impl CheckOptions {
+    pub fn offline_defaults(target: CheckTarget, format: OutputFormat) -> Self {
+        Self {
+            target,
+            format,
+            blind_packets: None,
+            on_unjudgeable: UnjudgeablePolicy::ReportOnly,
+            offline: false,
+            authority_config: None,
+            provider: None,
+            concurrency: DEFAULT_CONCURRENCY,
+            retries: DEFAULT_RETRIES,
+            deadline_ms: DEFAULT_DEADLINE_MS,
+            loopback_endpoint_override: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -74,6 +108,7 @@ pub struct CheckReport {
     pub comment_tally: CommentTally,
     pub case_tally: CaseTally,
     pub blind_packets_count: usize,
+    pub metrics: RunMetrics,
     pub cases: Vec<CaseReport>,
     pub next: &'static str,
 }
@@ -287,8 +322,63 @@ fn next_action_label(status: ExitStatus) -> &'static str {
     }
 }
 
-/// Runs the deterministic offline-first `cerno check` pipeline without mutating the working tree.
+fn format_rule_instructions(rule: &RuleSpec) -> String {
+    if rule.criteria.is_empty() {
+        return rule.question.to_string();
+    }
+    let mut out = String::from(rule.question);
+    out.push_str("\nCriteria:\n");
+    for c in rule.criteria {
+        out.push_str("- ");
+        out.push_str(c);
+        out.push('\n');
+    }
+    out
+}
+
+fn select_transient_diag(cases: &[CaseReport]) -> Option<DiagCode> {
+    let mut best: Option<(u8, DiagCode)> = None;
+    for c in cases {
+        let UnitOutcome::Indeterminate {
+            cause: Cause::Transient(t),
+            ..
+        } = c.outcome
+        else {
+            continue;
+        };
+        let (prio, code) = match t {
+            TransientCause::AuthRejected => (6, DiagCode::ProviderCredentialsRejected),
+            TransientCause::RateLimited => (5, DiagCode::ProviderRateLimited),
+            TransientCause::BudgetExhausted => (4, DiagCode::BudgetLimitReached),
+            TransientCause::DeadlineExceeded => (3, DiagCode::DeadlineReached),
+            TransientCause::Unreachable => (2, DiagCode::ProviderTransportFailed),
+            TransientCause::Offline => (1, DiagCode::OfflineModeActive),
+        };
+        if best.is_none_or(|(p, _)| prio > p) {
+            best = Some((prio, code));
+        }
+    }
+    best.map(|(_, code)| code)
+}
+
+struct PendingSubject {
+    subject: CommentSubject,
+    path_denied: bool,
+    secret_suspected: bool,
+    risk_features: Vec<RiskFeature>,
+    safe_owner_symbol: Option<String>,
+    unresolved_rules: Vec<(usize, Digest256)>,
+}
+
+/// Runs `cerno check` using process environment captured at the CLI boundary.
 pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
+    let env = RuntimeEnv::capture_from_process();
+    run_check_with_env(cwd, opts, &env)
+}
+
+/// Runs the deterministic offline-first `cerno check` pipeline with explicit `RuntimeEnv`
+/// (zero `std::env::set_var` in tests) and zero unintended working-tree writes.
+pub fn run_check_with_env(cwd: &Path, opts: &CheckOptions, env: &RuntimeEnv) -> CheckExecution {
     let snapshot = match &opts.target {
         CheckTarget::Staged => collect_staged(cwd),
         CheckTarget::Base(rev) => collect_base(cwd, rev),
@@ -338,6 +428,47 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
         }
     };
 
+    let repo_policy = match RepoPolicy::parse(snapshot.policy_bytes.as_deref()) {
+        Ok(p) => p,
+        Err(_) => {
+            return CheckExecution {
+                status: ExitStatus::UsageOrConfig,
+                diag: Some(DiagCode::ConfigInvalid),
+                stdout: None,
+            };
+        }
+    };
+
+    let resolved_trust = match resolve_user_trust(
+        &snapshot.repo_root,
+        snapshot.origin_remote_url.as_deref(),
+        opts.authority_config.as_deref(),
+        env.home_dir.as_deref(),
+        opts.provider,
+    ) {
+        Ok(t) => t,
+        Err(_) => {
+            return CheckExecution {
+                status: ExitStatus::UsageOrConfig,
+                diag: Some(DiagCode::ConfigInvalid),
+                stdout: None,
+            };
+        }
+    };
+
+    // Monotonically narrow out-of-repo Authority with repo cerno.toml and CLI `--offline`.
+    let mut authority = resolved_trust.authority;
+    if let Some(ref repo_restrictions) = repo_policy.restrictions {
+        authority = authority.narrowed_by(repo_restrictions);
+    }
+    authority = authority.narrowed_by(&Restrictions {
+        force_offline: opts.offline,
+        disable_local_models: opts.offline,
+        max_requests: None,
+        max_micro_usd: None,
+        max_input_bytes: None,
+    });
+
     let Ok(rules) = builtin_comment_rules() else {
         return CheckExecution {
             status: ExitStatus::Internal,
@@ -353,16 +484,16 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
         };
     };
 
-    let Ok(default_model) = ModelPin::try_new("gemini-decision-1") else {
+    let Ok(offline_fallback_model) = ModelPin::try_new("gemini-decision-1") else {
         return CheckExecution {
             status: ExitStatus::Internal,
             diag: Some(DiagCode::InternalDefect),
             stdout: None,
         };
     };
-    let Ok(default_grant) = ModelGrant::try_new(
+    let Ok(offline_fallback_grant) = ModelGrant::try_new(
         ProviderKind::Gemini,
-        default_model,
+        offline_fallback_model,
         TrustBoundary::ExternalPaidProvider,
     ) else {
         return CheckExecution {
@@ -372,22 +503,16 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
         };
     };
 
-    let authority = Authority::offline_default().narrowed_by(&Restrictions {
-        force_offline: opts.offline,
-        disable_local_models: opts.offline,
-        max_requests: None,
-        max_micro_usd: None,
-        max_input_bytes: None,
-    });
-    let mut budget = BudgetState::new();
-
     let mut skipped_files: BTreeMap<ExcludeReason, u64> = BTreeMap::new();
     let mut comment_tally = CommentTally::empty();
     let mut expected_cases: u64 = 0;
     let mut cases: Vec<CaseReport> = Vec::new();
     let mut blind_packets: Vec<ReviewPacket> = Vec::new();
     let mut had_panic = false;
-    let mut had_offline = false;
+
+    let mut pending_subjects: Vec<PendingSubject> = Vec::new();
+    let mut seen_content_digests: BTreeSet<Digest256> = BTreeSet::new();
+    let mut duplicate_input_subjects: u64 = 0;
 
     for changed in &snapshot.changed_files {
         match &changed.payload {
@@ -519,9 +644,13 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                     .saturating_mul(u64::try_from(rules.len()).unwrap_or(u64::MAX));
                 expected_cases = expected_cases.saturating_add(planned_selected_cases);
 
-                let path_denied = is_denied_secret_path(changed.path.as_str());
+                let path_denied = is_denied_secret_path(changed.path.as_str())
+                    || repo_policy.is_extra_denied(changed.path.as_str());
 
-                for subject in &diff.selected {
+                for subject in diff.selected {
+                    if !seen_content_digests.insert(subject.content_digest()) {
+                        duplicate_input_subjects += 1;
+                    }
                     let secret_suspected = contains_suspected_secret(&subject.normalized_comment)
                         || contains_suspected_secret(&subject.normalized_anchor);
                     let risk_features = extract_risk_features(
@@ -535,7 +664,8 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                         subject.owner_symbol.clone()
                     };
 
-                    for rule in &rules {
+                    let mut unresolved_rules = Vec::new();
+                    for (rule_idx, rule) in rules.iter().enumerate() {
                         let premise_digest = compute_premise_digest(
                             &rule.id,
                             rule.rule_digest,
@@ -543,7 +673,6 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                             &subject.normalized_anchor,
                             subject.context_digest,
                         );
-
                         if let Some(res) = ledger.lookup(premise_digest, &rule.id, &subject.path) {
                             cases.push(CaseReport {
                                 premise_digest,
@@ -559,61 +688,222 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                                 risk_features: risk_features.clone(),
                                 remediation_hint: rule.remediation_hint,
                             });
-                            continue;
+                        } else {
+                            unresolved_rules.push((rule_idx, premise_digest));
                         }
+                    }
 
-                        // Verify trust boundary before any System 1 egress; offline default yields Transient(Offline).
-                        let cause = match authority.permit(
-                            &default_grant,
-                            Vec::new(),
+                    if !unresolved_rules.is_empty() {
+                        pending_subjects.push(PendingSubject {
+                            subject,
                             path_denied,
                             secret_suspected,
-                            0,
-                            &mut budget,
-                        ) {
-                            Ok(_permitted) => Cause::Transient(TransientCause::Offline),
-                            Err(c) => c,
-                        };
-                        let redacted = matches!(
-                            cause,
-                            Cause::Unjudgeable(
-                                UnjudgeableReason::DenyGlob | UnjudgeableReason::SecretSuspected
-                            )
-                        );
-                        let trigger = if redacted {
-                            HandoffTrigger::UnjudgeableAlternativeReview
-                        } else {
-                            HandoffTrigger::NeedsIndependentReview
-                        };
-                        if matches!(cause, Cause::Transient(TransientCause::Offline)) {
-                            had_offline = true;
-                        }
-                        blind_packets.push(build_blind_packet(
-                            premise_digest,
-                            rule,
-                            subject,
-                            trigger,
-                            redacted,
-                        ));
-                        cases.push(CaseReport {
-                            premise_digest,
-                            rule_id: rule.id.clone(),
-                            path: subject.path.clone(),
-                            owner_symbol: safe_owner_symbol.clone(),
-                            start_line: subject.comment_span.start_line,
-                            end_line: subject.comment_span.end_line,
-                            outcome: UnitOutcome::Indeterminate {
-                                cause,
-                                severity: rule.severity,
-                            },
-                            risk_features: risk_features.clone(),
-                            remediation_hint: rule.remediation_hint,
+                            risk_features,
+                            safe_owner_symbol,
+                            unresolved_rules,
                         });
                     }
                 }
             }
         }
     }
+
+    // Decide whether live System 1 evaluation is permitted for the resolved target.
+    let live_target = resolved_trust
+        .active_target
+        .as_ref()
+        .filter(|t| match t.grant.boundary() {
+            TrustBoundary::ExternalPaidProvider => authority.egress_enabled(),
+            TrustBoundary::LocalLoopback => authority.allow_local_models(),
+        });
+
+    let metrics = if let Some(target) = live_target
+        && !pending_subjects.is_empty()
+    {
+        let mut work_items = Vec::with_capacity(pending_subjects.len());
+        for (idx, p) in pending_subjects.iter().enumerate() {
+            let mut questions = BTreeMap::new();
+            for &(rule_idx, _) in &p.unresolved_rules {
+                let rule = &rules[rule_idx];
+                questions.insert(rule.id.as_str().to_string(), format_rule_instructions(rule));
+            }
+            let state_snippet = format!(
+                "{}\n{}",
+                p.subject.normalized_comment, p.subject.normalized_anchor
+            );
+            work_items.push(SubjectWorkItem {
+                subject_idx: idx,
+                state_snippet,
+                path_denied: p.path_denied,
+                secret_suspected: p.secret_suspected,
+                questions,
+            });
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(opts.deadline_ms.max(1));
+        let params = LiveExecutionParams {
+            authority: &authority,
+            target,
+            env,
+            loopback_override: opts.loopback_endpoint_override.as_deref(),
+            concurrency: opts.concurrency,
+            max_retries: opts.retries,
+            deadline,
+            duplicate_input_subjects,
+        };
+        let batch_outcome = match execute_live_batch(&work_items, &params) {
+            Ok(b) => b,
+            Err(RunnerError::InvalidBand) => {
+                return CheckExecution {
+                    status: ExitStatus::UsageOrConfig,
+                    diag: Some(DiagCode::CalibrationBandInvalid),
+                    stdout: None,
+                };
+            }
+            Err(RunnerError::SyncPoisoned) => {
+                return CheckExecution {
+                    status: ExitStatus::Internal,
+                    diag: Some(DiagCode::InternalDefect),
+                    stdout: None,
+                };
+            }
+        };
+
+        for (idx, p) in pending_subjects.iter().enumerate() {
+            let subj_res: &SubjectScoresResult = batch_outcome
+                .results
+                .get(&idx)
+                .unwrap_or(&Err(Cause::Defect(DefectCause::InvariantBroken)));
+            let risk_veto = p.risk_features.first().copied();
+
+            for &(rule_idx, premise_digest) in &p.unresolved_rules {
+                let rule = &rules[rule_idx];
+                let observed = match subj_res {
+                    Ok(scores) => scores
+                        .get(rule.id.as_str())
+                        .copied()
+                        .ok_or(Cause::Defect(DefectCause::InvariantBroken)),
+                    Err(cause) => Err(*cause),
+                };
+                let outcome =
+                    evaluate_gate(observed, &batch_outcome.band, rule.severity, risk_veto);
+
+                match outcome {
+                    UnitOutcome::Judged {
+                        judgment: Judgment::Escalate,
+                        ..
+                    } => {
+                        blind_packets.push(build_blind_packet(
+                            premise_digest,
+                            rule,
+                            &p.subject,
+                            HandoffTrigger::NeedsIndependentReview,
+                            p.path_denied || p.secret_suspected,
+                        ));
+                    }
+                    UnitOutcome::Indeterminate { cause, .. } => {
+                        let redacted = p.path_denied
+                            || p.secret_suspected
+                            || matches!(
+                                cause,
+                                Cause::Unjudgeable(
+                                    UnjudgeableReason::DenyGlob
+                                        | UnjudgeableReason::SecretSuspected
+                                )
+                            );
+                        let trigger = if matches!(cause, Cause::Unjudgeable(_)) {
+                            HandoffTrigger::UnjudgeableAlternativeReview
+                        } else {
+                            HandoffTrigger::NeedsIndependentReview
+                        };
+                        blind_packets.push(build_blind_packet(
+                            premise_digest,
+                            rule,
+                            &p.subject,
+                            trigger,
+                            redacted,
+                        ));
+                    }
+                    UnitOutcome::Judged {
+                        judgment: Judgment::Flag | Judgment::Pass,
+                        ..
+                    }
+                    | UnitOutcome::Resolved { .. } => {}
+                }
+
+                cases.push(CaseReport {
+                    premise_digest,
+                    rule_id: rule.id.clone(),
+                    path: p.subject.path.clone(),
+                    owner_symbol: p.safe_owner_symbol.clone(),
+                    start_line: p.subject.comment_span.start_line,
+                    end_line: p.subject.comment_span.end_line,
+                    outcome,
+                    risk_features: p.risk_features.clone(),
+                    remediation_hint: rule.remediation_hint,
+                });
+            }
+        }
+
+        batch_outcome.metrics
+    } else {
+        // Offline default (or narrowed offline): zero network I/O, still enforcing secret/deny classification.
+        let mut budget = BudgetState::new();
+        for p in &pending_subjects {
+            for &(rule_idx, premise_digest) in &p.unresolved_rules {
+                let rule = &rules[rule_idx];
+                let cause = match authority.permit(
+                    &offline_fallback_grant,
+                    Vec::new(),
+                    p.path_denied,
+                    p.secret_suspected,
+                    0,
+                    &mut budget,
+                ) {
+                    Ok(_) => Cause::Transient(TransientCause::Offline),
+                    Err(c) => c,
+                };
+                let redacted = p.path_denied
+                    || p.secret_suspected
+                    || matches!(
+                        cause,
+                        Cause::Unjudgeable(
+                            UnjudgeableReason::DenyGlob | UnjudgeableReason::SecretSuspected
+                        )
+                    );
+                let trigger = if redacted {
+                    HandoffTrigger::UnjudgeableAlternativeReview
+                } else {
+                    HandoffTrigger::NeedsIndependentReview
+                };
+                blind_packets.push(build_blind_packet(
+                    premise_digest,
+                    rule,
+                    &p.subject,
+                    trigger,
+                    redacted,
+                ));
+                cases.push(CaseReport {
+                    premise_digest,
+                    rule_id: rule.id.clone(),
+                    path: p.subject.path.clone(),
+                    owner_symbol: p.safe_owner_symbol.clone(),
+                    start_line: p.subject.comment_span.start_line,
+                    end_line: p.subject.comment_span.end_line,
+                    outcome: UnitOutcome::Indeterminate {
+                        cause,
+                        severity: rule.severity,
+                    },
+                    risk_features: p.risk_features.clone(),
+                    remediation_hint: rule.remediation_hint,
+                });
+            }
+        }
+        RunMetrics {
+            duplicate_input_subjects,
+            ..RunMetrics::default()
+        }
+    };
 
     let mut case_tally = CaseTally::new(expected_cases);
     for c in &cases {
@@ -648,6 +938,7 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
         comment_tally,
         case_tally,
         blind_packets_count: blind_packets.len(),
+        metrics,
         cases,
         next: next_action_label(status),
     };
@@ -674,11 +965,8 @@ pub fn run_check(cwd: &Path, opts: &CheckOptions) -> CheckExecution {
                 Some(DiagCode::InternalDefect)
             }
         }
-        ExitStatus::Incomplete if had_offline => Some(DiagCode::OfflineModeActive),
-        ExitStatus::Ok
-        | ExitStatus::Findings
-        | ExitStatus::UsageOrConfig
-        | ExitStatus::Incomplete => None,
+        ExitStatus::Incomplete => select_transient_diag(&report.cases),
+        ExitStatus::Ok | ExitStatus::Findings | ExitStatus::UsageOrConfig => None,
     };
 
     CheckExecution {

@@ -24,6 +24,7 @@ gix = { version = "0.91", default-features = false, features = ["status", "index
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc", "raw_value"] }
 thiserror = { version = "2.0", default-features = false }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
